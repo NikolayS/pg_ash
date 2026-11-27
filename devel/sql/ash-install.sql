@@ -1150,11 +1150,18 @@ declare
   v_debug_logging bool;
   v_sampling_enabled bool;
   v_sample_seconds numeric;
-  v_rec record;
+  v_pids integer[];
+  v_datids oid[];
+  v_states text[];
+  v_wait_types text[];
+  v_wait_events text[];
+  v_backend_types text[];
+  v_query_ids bigint[];
+  v_idx integer;
+  v_wait_key text;
   v_datid_rec record;
   v_data integer[];
   v_active_count smallint;
-  v_current_wait_id smallint;
   v_current_slot smallint;
   v_rows_inserted int := 0;
   v_missed_count bigint;
@@ -1215,92 +1222,104 @@ begin
   v_current_slot := ash.current_slot();
 
   /*
-   * Sampler: 4 pg_stat_activity reads (single-database setup).
-   *   1. Wait event registration loop
-   *   2. Query_map registration INSERT
-   *   3. Distinct datids loop
-   *   4. Per-datid encoding CTE (+ active_count)
-   * Reads 1-2 are non-atomic (separate queries) — a backend may appear in
-   * one but not the other. This is harmless: query_map gets an extra entry,
-   * or a wait event registers one tick early.
-   * No temp tables — avoids pg_class/pg_attribute catalog churn per tick.
-   */
-
-  -- Read 1: register new wait events; optionally log each sampled session.
-  /*
+   * Sampler: single pg_stat_activity read per tick (#317).
+   *   Postgres caches PgBackendStatus (state, query_id, datid) on the first
+   *   pg_stat_activity scan in a transaction, while wait_event_type and
+   *   wait_event are read live from PGPROC on every scan. Multiple scans in
+   *   one transaction therefore pair stale state from the first read with
+   *   newer live wait events from later reads (e.g. active + Client:ClientRead
+   *   after a short query finishes, or idle in transaction + Lock/WAL waits).
+   *
+   *   Clearing the transaction-local stats snapshot and capturing all sampled
+   *   columns in one bare scan eliminates cross-read skew, guarantees every
+   *   captured wait event and query_id is registered before encoding, and
+   *   avoids temp-table catalog churn.
+   *
    * CPU* means the backend is active with no wait event reported. This is
    * either genuine CPU work or an uninstrumented code path in Postgres.
    * The asterisk signals this ambiguity. See https://gaps.wait.events
+   */
+  perform pg_stat_clear_snapshot();
+
+  select
+    array_agg(activity.pid),
+    array_agg(coalesce(activity.datid, 0::oid)),
+    array_agg(activity.state),
+    array_agg(coalesce(activity.wait_event_type,
+      case
+        when activity.state = 'active'                   then 'CPU*'
+        when activity.state like 'idle in transaction%'  then 'IdleTx'
+      end
+    )),
+    array_agg(coalesce(activity.wait_event,
+      case
+        when activity.state = 'active'                   then 'CPU*'
+        when activity.state like 'idle in transaction%'  then 'IdleTx'
+      end
+    )),
+    array_agg(activity.backend_type),
+    array_agg(activity.query_id)
+  into
+    v_pids,
+    v_datids,
+    v_states,
+    v_wait_types,
+    v_wait_events,
+    v_backend_types,
+    v_query_ids
+  from pg_stat_activity as activity
+  where activity.state in (
+      'active', 'idle in transaction', 'idle in transaction (aborted)'
+    )
+    and (activity.backend_type = 'client backend'
+     or (v_include_bg and activity.backend_type in (
+       'autovacuum worker', 'logical replication worker',
+       'parallel worker', 'background worker'
+     )))
+    and activity.pid <> pg_backend_pid();
+
+  if v_pids is null then
+    return 0;
+  end if;
+
+  /*
+   * Register new wait events and optionally log each sampled session from the
+   * single captured snapshot. Wait event registration skips duplicates via a
+   * seen-set (text[] + ANY check) to avoid repeated lookups.
    *
    * Debug logging (when v_debug_logging = true):
    *   Uses RAISE LOG — goes to server log only, never to the client.
    *   Independent of log_min_messages and client_min_messages.
    *   Enable:  select ash.set_debug_logging(true);
    *   Disable: select ash.set_debug_logging(false);
-   *
-   * Both tasks share one pg_stat_activity scan. Wait event registration skips
-   * duplicates via a seen-set (text[] + ANY check) to avoid repeated lookups.
    */
-  for v_rec in
-    select
-      activity.pid,
-      activity.state,
-      coalesce(activity.wait_event_type,
-        case
-          when activity.state = 'active'                   then 'CPU*'
-          when activity.state like 'idle in transaction%'  then 'IdleTx'
-        end
-      ) as wait_type,
-      coalesce(activity.wait_event,
-        case
-          when activity.state = 'active'                   then 'CPU*'
-          when activity.state like 'idle in transaction%'  then 'IdleTx'
-        end
-      ) as wait_event,
-      activity.backend_type,
-      activity.query_id
-    from pg_stat_activity as activity
-    where activity.state in (
-        'active', 'idle in transaction', 'idle in transaction (aborted)'
-      )
-      and (activity.backend_type = 'client backend'
-       or (v_include_bg and activity.backend_type in (
-         'autovacuum worker', 'logical replication worker',
-         'parallel worker', 'background worker'
-       )))
-      and activity.pid <> pg_backend_pid()
-  loop
-    -- Register wait event if not yet seen this tick (in-memory dedup).
-    if not (v_rec.state || '|' || v_rec.wait_type || '|' || v_rec.wait_event
-            = any(v_seen_waits)) then
-      v_seen_waits := v_seen_waits
-        || (v_rec.state || '|' || v_rec.wait_type || '|' || v_rec.wait_event);
+  for v_idx in 1..array_length(v_pids, 1) loop
+    v_wait_key :=
+      v_states[v_idx] || '|' || v_wait_types[v_idx] || '|' || v_wait_events[v_idx];
+    if not (v_wait_key = any(v_seen_waits)) then
+      v_seen_waits := v_seen_waits || v_wait_key;
       if not exists (
         select from ash.wait_event_map
-        where state = v_rec.state
-          and type = v_rec.wait_type
-          and event = v_rec.wait_event
+        where state = v_states[v_idx]
+          and type = v_wait_types[v_idx]
+          and event = v_wait_events[v_idx]
       ) then
         perform ash._register_wait(
-          v_rec.state, v_rec.wait_type, v_rec.wait_event
+          v_states[v_idx], v_wait_types[v_idx], v_wait_events[v_idx]
         );
       end if;
     end if;
 
-    /*
-     * Debug logging: RAISE LOG goes to server log only, never to the client.
-     * Independent of log_min_messages and client_min_messages.
-     */
     if v_debug_logging then
       raise log
         'ash.take_sample: pid=% state=% wait_type=% wait_event=% '
         'backend_type=% query_id=%',
-        v_rec.pid, v_rec.state, v_rec.wait_type, v_rec.wait_event,
-        v_rec.backend_type, coalesce(v_rec.query_id::text, '(null)');
+        v_pids[v_idx], v_states[v_idx], v_wait_types[v_idx], v_wait_events[v_idx],
+        v_backend_types[v_idx], coalesce(v_query_ids[v_idx]::text, '(null)');
     end if;
   end loop;
 
-  -- Read 2: register query_ids into current slot's query_map.
+  -- Register query_ids from the captured snapshot into current slot's query_map.
   /*
    * Partitioned query_map: TRUNCATE resets on rotation, but between rotations
    * PG14-15 volatile SQL comments can flood query_map. 50k hard cap per
@@ -1310,37 +1329,24 @@ begin
    * pg_class.reltuples — immediately accurate after TRUNCATE (reltuples
    * can remain stale or be -1 until autovacuum/ANALYZE catches up).
    */
-  execute format(
-    'insert into ash.query_map_%1$s (query_id) '
-    'select distinct activity.query_id '
-    'from pg_stat_activity as activity '
-    'where activity.query_id is not null '
-    '  and activity.state in (''active'', ''idle in transaction'', '
-    '    ''idle in transaction (aborted)'') '
-    '  and (activity.backend_type = ''client backend'' '
-    '   or ($1 and activity.backend_type in (''autovacuum worker'', '
-    '     ''logical replication worker'', ''parallel worker'', '
-    '     ''background worker''))) '
-    '  and activity.pid <> pg_backend_pid() '
-    '  and not exists (select 1 from ash.query_map_%1$s offset 49999 limit 1) '
-    'on conflict (query_id) do nothing',
-    v_current_slot
-  ) using v_include_bg;
+  if array_remove(v_query_ids, null) <> '{}' then
+    execute format(
+      'insert into ash.query_map_%1$s (query_id) '
+      'select distinct q.query_id '
+      'from unnest($1::bigint[]) as q(query_id) '
+      'where q.query_id is not null '
+      '  and not exists (select 1 from ash.query_map_%1$s offset 49999 limit 1) '
+      'on conflict (query_id) do nothing',
+      v_current_slot
+    ) using v_query_ids;
+  end if;
 
-  -- Read 2+3: per-database encoding. Build and insert encoded arrays — one
-  -- per database. Uses CTEs instead of temp tables to avoid catalog churn.
+  -- Per-database encoding from the captured snapshot. Build and insert encoded
+  -- arrays — one per database. Uses CTEs instead of temp tables to avoid
+  -- catalog churn.
   for v_datid_rec in
-    select distinct coalesce(activity.datid, 0::oid) as datid
-    from pg_stat_activity as activity
-    where activity.state in (
-        'active', 'idle in transaction', 'idle in transaction (aborted)'
-      )
-      and (activity.backend_type = 'client backend'
-       or (v_include_bg and activity.backend_type in (
-         'autovacuum worker', 'logical replication worker',
-         'parallel worker', 'background worker'
-       )))
-      and activity.pid <> pg_backend_pid()
+    select distinct d.datid
+    from unnest(v_datids) as d(datid)
   loop
     begin
       -- Single query: snapshot → group by wait → encode → flatten.
@@ -1348,28 +1354,17 @@ begin
         select
           event_map.id as wait_id,
           coalesce(query_map.id, 0) as map_id
-        from pg_stat_activity as activity
+        from unnest(
+          v_datids, v_states, v_wait_types, v_wait_events, v_query_ids
+        ) as activity(datid, state, wait_type, wait_event, query_id)
         join ash.wait_event_map as event_map
-         on event_map.state = activity.state
-        and event_map.type = coalesce(activity.wait_event_type,
-            case when activity.state = 'active' then 'CPU*'
-              when activity.state like 'idle in transaction%' then 'IdleTx' end)
-        and event_map.event = coalesce(activity.wait_event,
-            case when activity.state = 'active' then 'CPU*'
-              when activity.state like 'idle in transaction%' then 'IdleTx' end)
+          on event_map.state = activity.state
+         and event_map.type = activity.wait_type
+         and event_map.event = activity.wait_event
         left join ash.query_map_all as query_map
           on query_map.slot = v_current_slot
-          and query_map.query_id = activity.query_id
-        where activity.state in (
-            'active', 'idle in transaction', 'idle in transaction (aborted)'
-          )
-          and (activity.backend_type = 'client backend'
-           or (v_include_bg and activity.backend_type in (
-             'autovacuum worker', 'logical replication worker',
-             'parallel worker', 'background worker'
-           )))
-          and activity.pid <> pg_backend_pid()
-          and coalesce(activity.datid, 0::oid) = v_datid_rec.datid
+         and query_map.query_id = activity.query_id
+        where activity.datid = v_datid_rec.datid
       ),
       groups as (
         select
