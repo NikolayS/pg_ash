@@ -6815,11 +6815,22 @@ declare
   v_coarser_query_history boolean;
   v_extrema_supported boolean;
   v_raw_start timestamptz;
-  v_has_pgss boolean := false;
   v_pgss_schema text;
-  v_pgss_query_sql text;
+  v_pgss_batch_sql text;
   v_key_num bigint;
   v_datid oid;
+  v_has_lookup boolean := false;
+  v_row_count integer := 0;
+  v_idx integer;
+  v_keys text[] := '{}';
+  v_key_nums bigint[] := '{}';
+  v_datids oid[] := '{}';
+  v_avg_aas numeric[] := '{}';
+  v_peak_aas numeric[] := '{}';
+  v_p99_aas numeric[] := '{}';
+  v_backend_seconds numeric[] := '{}';
+  v_pcts numeric[] := '{}';
+  v_query_texts text[];
 begin
   if v_from > v_to then
     raise exception
@@ -6945,23 +6956,13 @@ begin
   v_extrema_supported := v_grain_secs <= v_requested_bucket_secs;
 
   /*
-   * pgss presence/readability probe, schema-qualified from the catalog (#115):
-   * name resolution SKIPS search_path schemas the caller lacks USAGE on, so an
-   * unqualified reference could fall through to a planted
-   * public.pg_stat_statements and flip v_has_pgss on attacker data.
+   * Catalog-derived pgss schema (#115). Resolved once per call without a
+   * probing scan of pg_stat_statements (#318): the view materializes every
+   * entry and query text on each invocation, so probing costs a full read
+   * even when no returned keys need text.
    */
   v_pgss_schema := case when dimension = 'query_id'
                         then ash._pgss_schema() end;
-  if v_pgss_schema is not null then
-    begin
-      execute format('select 1 from %I.pg_stat_statements limit 1',
-                     v_pgss_schema);
-      v_pgss_query_sql := format(ash._pgss_query_text_sql(), v_pgss_schema);
-      v_has_pgss := true;
-    exception when others then
-      v_has_pgss := false;
-    end;
-  end if;
 
   for
     key,
@@ -7108,22 +7109,105 @@ begin
            end desc, per_key.total desc
   limit greatest(n, 0)
   loop
-    query_text := null;
-    if dimension = 'query_id' and v_has_pgss
-       and v_key_num is not null and v_datid is not null then
-      -- Catalog-qualified lookup (#115); returns null on any
-      -- failure, never text from a shadowing relation. A NULL v_datid means
-      -- the key spans ASH databases, so attaching one database's text is unsafe.
-      -- Reuse this call's trusted schema. Do not repeat catalog discovery per key.
+    if v_pgss_schema is null then
+      query_text := null;
+      return next;
+    else
+      v_row_count := v_row_count + 1;
+      v_keys[v_row_count] := key;
+      v_key_nums[v_row_count] := v_key_num;
+      v_datids[v_row_count] := v_datid;
+      v_avg_aas[v_row_count] := avg_aas;
+      v_peak_aas[v_row_count] := peak_aas;
+      v_p99_aas[v_row_count] := p99_aas;
+      v_backend_seconds[v_row_count] := backend_seconds;
+      v_pcts[v_row_count] := pct;
+      if v_key_num is not null and v_datid is not null then
+        v_has_lookup := true;
+      end if;
+    end if;
+  end loop;
+
+  if v_row_count > 0 then
+    if v_has_lookup then
+      /*
+       * Single catalog-qualified scan of pg_stat_statements for all returned
+       * keys (#115, #318). A NULL v_datid means the key spans ASH databases,
+       * so attaching one database's text is unsafe and distinct_req skips it.
+       * Reuses the shared attribution template (ash._pgss_query_text_sql())
+       * over the pre-filtered slice; any failure leaves query_text NULL —
+       * degraded, never spoofed.
+       */
       begin
-        execute v_pgss_query_sql
-          into query_text using 100, v_key_num, v_datid;
+        v_pgss_batch_sql := format(
+          'with raw_req as ('
+          '  select req.ord, req.queryid, req.dbid '
+          '  from unnest($2::bigint[], $3::oid[]) '
+          '    with ordinality as req(queryid, dbid, ord)'
+          '), '
+          'distinct_req as ('
+          '  select distinct raw_req.queryid as req_qid, raw_req.dbid as req_dbid '
+          '  from raw_req '
+          '  where raw_req.queryid is not null '
+          '    and raw_req.dbid is not null'
+          '), '
+          'pgss_slice as materialized ('
+          '  select pgss.queryid, pgss.dbid, pgss.query '
+          '  from %1$I.pg_stat_statements as pgss '
+          '  where pgss.queryid = any(array(select distinct req_qid from distinct_req)) '
+          '    and pgss.dbid = any(array(select distinct req_dbid from distinct_req))'
+          '), '
+          'resolved(queryid, dbid, query_text) as ('
+          '  %2$s'
+          ') '
+          'select array_agg(resolved.query_text order by raw_req.ord) '
+          'from raw_req '
+          'left join resolved '
+          '  on resolved.queryid = raw_req.queryid '
+          ' and resolved.dbid = raw_req.dbid',
+          v_pgss_schema,
+          replace(
+            replace(
+              replace(
+                replace(
+                  regexp_replace(
+                    ash._pgss_query_text_sql(),
+                    '^\s*select\s+',
+                    'select req.req_qid, req.req_dbid, '
+                  ),
+                  ' from %I.pg_stat_statements ',
+                  ' from distinct_req as req '
+                  'join pgss_slice '
+                  '  on pgss_slice.queryid = req.req_qid '
+                  ' and pgss_slice.dbid = req.req_dbid '
+                ),
+                ' having ',
+                ' group by req.req_qid, req.req_dbid having '
+              ),
+              '$2', 'req.req_qid'
+            ),
+            '$3', 'req.req_dbid'
+          )
+        );
+        execute v_pgss_batch_sql
+          into v_query_texts using 100, v_key_nums, v_datids;
       exception when others then
-        query_text := null;
+        v_query_texts := null;
       end;
     end if;
-    return next;
-  end loop;
+
+    for v_idx in 1..v_row_count loop
+      key := v_keys[v_idx];
+      query_text := case when v_query_texts is not null
+                         then v_query_texts[v_idx] end;
+      avg_aas := v_avg_aas[v_idx];
+      peak_aas := v_peak_aas[v_idx];
+      p99_aas := v_p99_aas[v_idx];
+      backend_seconds := v_backend_seconds[v_idx];
+      pct := v_pcts[v_idx];
+      return next;
+    end loop;
+  end if;
 end;
 $$;
 
@@ -7605,9 +7689,18 @@ declare
   v_slots smallint[];
   v_datid oid;
   v_row_datid oid;
-  v_has_pgss boolean := false;
   v_pgss_schema text;
-  v_pgss_query_sql text;
+  v_pgss_batch_sql text;
+  v_has_lookup boolean := false;
+  v_row_count integer := 0;
+  v_idx integer;
+  v_sample_times timestamptz[] := '{}';
+  v_database_names text[] := '{}';
+  v_active_backends smallint[] := '{}';
+  v_wait_events text[] := '{}';
+  v_query_ids bigint[] := '{}';
+  v_row_datids oid[] := '{}';
+  v_query_texts text[];
 begin
   -- Raw sample listing has no rollup equivalent.
   perform ash._require_raw_ring('ash.samples()');
@@ -7626,22 +7719,10 @@ begin
     if v_datid is null then return; end if;
   end if;
   /*
-   * pgss presence/readability probe, schema-qualified from the catalog (#115):
-   * an unqualified reference could resolve to a planted
-   * public.pg_stat_statements when the caller lacks USAGE on the real pgss
-   * schema (name resolution skips schemas without USAGE).
+   * Catalog-derived pgss schema (#115). Resolved once per call without a
+   * probing scan of pg_stat_statements (#318).
    */
   v_pgss_schema := ash._pgss_schema();
-  if v_pgss_schema is not null then
-    begin
-      execute format('select 1 from %I.pg_stat_statements limit 1',
-                     v_pgss_schema);
-      v_pgss_query_sql := format(ash._pgss_query_text_sql(), v_pgss_schema);
-      v_has_pgss := true;
-    exception when others then
-      v_has_pgss := false;
-    end;
-  end if;
 
   for sample_time, database_name, active_backends, wait_event, query_id, v_row_datid in
   with decoded as (
@@ -7696,18 +7777,96 @@ begin
   order by resolved.sample_ts desc, resolved.wait_event
   limit greatest(n, 0)
   loop
-    query_text := null;
-    if v_has_pgss and query_id is not null then
-      -- The schema came from the extension catalog before this output loop.
+    if v_pgss_schema is null then
+      query_text := null;
+      return next;
+    else
+      v_row_count := v_row_count + 1;
+      v_sample_times[v_row_count] := sample_time;
+      v_database_names[v_row_count] := database_name;
+      v_active_backends[v_row_count] := active_backends;
+      v_wait_events[v_row_count] := wait_event;
+      v_query_ids[v_row_count] := query_id;
+      v_row_datids[v_row_count] := v_row_datid;
+      if query_id is not null and v_row_datid is not null then
+        v_has_lookup := true;
+      end if;
+    end if;
+  end loop;
+
+  if v_row_count > 0 then
+    if v_has_lookup then
+      -- Single catalog-qualified pgss scan for all distinct (query_id, datid)
+      -- pairs in this result (#115, #318).
       begin
-        execute v_pgss_query_sql
-          into query_text using 80, query_id, v_row_datid;
+        v_pgss_batch_sql := format(
+          'with raw_req as ('
+          '  select req.ord, req.queryid, req.dbid '
+          '  from unnest($2::bigint[], $3::oid[]) '
+          '    with ordinality as req(queryid, dbid, ord)'
+          '), '
+          'distinct_req as ('
+          '  select distinct raw_req.queryid as req_qid, raw_req.dbid as req_dbid '
+          '  from raw_req '
+          '  where raw_req.queryid is not null '
+          '    and raw_req.dbid is not null'
+          '), '
+          'pgss_slice as materialized ('
+          '  select pgss.queryid, pgss.dbid, pgss.query '
+          '  from %1$I.pg_stat_statements as pgss '
+          '  where pgss.queryid = any(array(select distinct req_qid from distinct_req)) '
+          '    and pgss.dbid = any(array(select distinct req_dbid from distinct_req))'
+          '), '
+          'resolved(queryid, dbid, query_text) as ('
+          '  %2$s'
+          ') '
+          'select array_agg(resolved.query_text order by raw_req.ord) '
+          'from raw_req '
+          'left join resolved '
+          '  on resolved.queryid = raw_req.queryid '
+          ' and resolved.dbid = raw_req.dbid',
+          v_pgss_schema,
+          replace(
+            replace(
+              replace(
+                replace(
+                  regexp_replace(
+                    ash._pgss_query_text_sql(),
+                    '^\s*select\s+',
+                    'select req.req_qid, req.req_dbid, '
+                  ),
+                  ' from %I.pg_stat_statements ',
+                  ' from distinct_req as req '
+                  'join pgss_slice '
+                  '  on pgss_slice.queryid = req.req_qid '
+                  ' and pgss_slice.dbid = req.req_dbid '
+                ),
+                ' having ',
+                ' group by req.req_qid, req.req_dbid having '
+              ),
+              '$2', 'req.req_qid'
+            ),
+            '$3', 'req.req_dbid'
+          )
+        );
+        execute v_pgss_batch_sql
+          into v_query_texts using 80, v_query_ids, v_row_datids;
       exception when others then
-        query_text := null;
+        v_query_texts := null;
       end;
     end if;
-    return next;
-  end loop;
+
+    for v_idx in 1..v_row_count loop
+      sample_time := v_sample_times[v_idx];
+      database_name := v_database_names[v_idx];
+      active_backends := v_active_backends[v_idx];
+      wait_event := v_wait_events[v_idx];
+      query_id := v_query_ids[v_idx];
+      query_text := case when v_query_texts is not null
+                         then v_query_texts[v_idx] end;
+      return next;
+    end loop;
+  end if;
 end;
 $$;
 
