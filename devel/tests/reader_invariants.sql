@@ -173,6 +173,28 @@ begin
         format('chart color=%s guc=%s result=%s', v_color, v_guc, v_rows);
     end loop;
   end loop;
+  -- Reader scan-amplification guards: chart() decodes _grain_by() once (was 3x),
+  -- summary() calls top() 3 times (wait_event, database, query_id — was 4x),
+  -- and report() skips empty-minute _hr_top_events() calls.
+  v_before := pg_temp.invariant_calls('_grain_by');
+  perform * from ash.chart(v_from, v_to, n => 20, color => false);
+  v_calls := pg_temp.invariant_calls('_grain_by') - v_before;
+  assert v_calls = 1, format('chart expected 1 _grain_by call, got %s', v_calls);
+
+  v_before := pg_temp.invariant_calls('top');
+  perform * from ash.summary(v_from, v_to);
+  v_calls := pg_temp.invariant_calls('top') - v_before;
+  assert v_calls = 3, format('summary expected 3 top calls, got %s', v_calls);
+
+  truncate ash.rollup_1m;
+  insert into ash.rollup_1m (ts, datid, samples, peak_backends, wait_counts, query_counts)
+  values (v_start, v_datid, 48, 1, array[v_wait, 48], array[4201, 48]);
+  v_before := pg_temp.invariant_calls('_hr_top_events');
+  perform ash.report(v_from, v_to);
+  v_calls := pg_temp.invariant_calls('_hr_top_events') - v_before;
+  assert v_calls = 7,
+    format('single-class report expected 7 _hr_top_events calls (5 worst + 2 IO pct), got %s', v_calls);
+
   assert cardinality(v_failures) = 0, array_to_string(v_failures, E'\n');
   raise notice 'reader invariant work budgets PASSED';
 end;
