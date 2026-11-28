@@ -55,10 +55,11 @@ begin
   insert into pg_temp.pgss_mock (queryid, dbid, query)
   select i, v_datid, format('select %s as q /* %s */', i, repeat('x', 120))
   from generate_series(1, 20) as i;
-  -- Duplicate entry for the same (queryid, dbid) (e.g. different userid/toplevel)
-  -- and a second-database collision for queryid 16.
+  -- Duplicate entry for the same (queryid, dbid) (e.g. different userid/toplevel),
+  -- hidden NULL-queryid row (non-pg_read_all_stats), and second-database collision for queryid 16.
   insert into pg_temp.pgss_mock (queryid, dbid, query) values
     (1, v_datid, format('select 1 as a_earlier /* %s */', repeat('y', 120))),
+    (null, v_datid, '<insufficient privilege>'),
     (16, v_other_datid, 'select 16 as other_db_collision');
 
   execute format(
@@ -249,6 +250,43 @@ begin
     format('bulk compare(500 keys): rows=%s matched=%s scans=%s', v_rows, v_matched, v_after - v_before);
 
   raise notice 'PASS: batched pg_stat_statements scan counts and edge cases (#318)';
+end;
+$$;
+
+-- Case-insensitive / whitespace-tolerant batch template rewrite: uppercase SQL
+-- keywords in ash._pgss_query_text_sql() must still work for top() and samples().
+create or replace function ash._pgss_query_text_sql()
+returns text
+language sql
+immutable
+parallel safe
+set search_path = pg_catalog, ash
+as $$
+  select '  SELECT  left(min(query) filter (where queryid = $2), $1)  '
+         'FROM  %I.pg_stat_statements  '
+         'WHERE (queryid = $2 or ($3 is null and queryid is null)) '
+         'AND ($3 is null or dbid = $3) '
+         'HAVING $3 is not null or count(distinct dbid) = 1';
+$$;
+
+do $$
+declare
+  v_from timestamptz := date_trunc('minute', now()) - interval '2 minutes';
+  v_top_matched int;
+  v_samples_matched int;
+begin
+  select count(*) filter (where query_text = format('select %s as bulk_q', key))
+    into v_top_matched
+  from ash.top('query_id', v_from, v_from + interval '1 minute', n => 5);
+  assert v_top_matched = 5,
+    format('uppercase template rewrite top(): expected 5 matched, got %s', v_top_matched);
+
+  select count(*) filter (where query_text = format('select %s as bulk_q', query_id))
+    into v_samples_matched
+  from ash.samples(v_from, v_from + interval '1 minute', n => 5);
+  assert v_samples_matched = 5,
+    format('uppercase template rewrite samples(): expected 5 matched, got %s', v_samples_matched);
+  raise notice 'PASS: case-insensitive batch template rewrite (#318)';
 end;
 $$;
 

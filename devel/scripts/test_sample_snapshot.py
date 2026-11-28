@@ -163,9 +163,12 @@ def main():
         ), f"#317: stale idle-in-transaction state paired with PgSleep: {pair_lines!r}"
 
     # Multi-database check from the single pg_stat_activity scan.
+    with Session() as probe:
+        current_db = probe.sql("select current_database()")
+    other_db = "template1" if current_db == "postgres" else "postgres"
     with (
         Session(appname="ash_317_db1") as w1,
-        Session(appname="ash_317_db2", database="postgres") as w2,
+        Session(appname="ash_317_db2", database=other_db) as w2,
         Session() as sampler,
     ):
         sampler.sql("truncate ash.sample")
@@ -183,6 +186,72 @@ def main():
         )
         w1.sql("rollback")
         w2.sql("rollback")
+
+    # Aborted-transaction state + debug_logging + include_bg_workers check on the
+    # single-snapshot path (use psql without ON_ERROR_STOP so 1/0 leaves the
+    # backend idle in transaction (aborted)).
+    with Session() as sampler:
+        sampler.sql(
+            "truncate ash.sample; "
+            "update ash.config set include_bg_workers = true, debug_logging = true"
+        )
+    env = os.environ.copy()
+    env["PGAPPNAME"] = "ash_317_aborted"
+    aborted = subprocess.Popen(
+        [os.environ.get("PSQL", "psql"), "-XqAt"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        env=env,
+    )
+    try:
+        aborted.stdin.write("begin;\nselect 1/0;\n\\echo ready\n")
+        aborted.stdin.flush()
+        while True:
+            line = aborted.stdout.readline()
+            assert line, "aborted worker exited unexpectedly"
+            if line.strip() == "ready":
+                break
+        with Session() as sampler:
+            wait_for_worker(
+                sampler, "ash_317_aborted", "idle in transaction (aborted)", "ClientRead"
+            )
+            inserted = int(sampler.sql("select ash.take_sample()"))
+            assert inserted >= 1, (
+                f"#317 aborted tx: expected >= 1 sample row, got {inserted}"
+            )
+            aborted_rows = int(
+                sampler.sql(
+                    """
+                    with decoded as (
+                      select -s.data[i] as wait_id, s.data[i + 1] as backends
+                      from ash.sample as s
+                      cross join lateral generate_subscripts(s.data, 1) as i
+                      where s.data[i] < 0
+                    )
+                    select coalesce(sum(d.backends), 0)
+                    from decoded as d
+                    join ash.wait_event_map as m on m.id = d.wait_id
+                    where m.state = 'idle in transaction (aborted)'
+                      and m.type = 'Client'
+                      and m.event = 'ClientRead'
+                    """
+                )
+            )
+            assert aborted_rows >= 1, (
+                f"#317 aborted tx: expected idle in transaction (aborted)|Client:ClientRead, got {aborted_rows}"
+            )
+    finally:
+        aborted.stdin.write("rollback;\n\\q\n")
+        aborted.stdin.flush()
+        aborted.stdin.close()
+        aborted.wait(timeout=10)
+        aborted.stdout.close()
+        with Session() as cleanup:
+            cleanup.sql(
+                "update ash.config set include_bg_workers = false, debug_logging = false"
+            )
 
     print("PASS: take_sample() single fresh snapshot and multi-db encoding (#317)")
 

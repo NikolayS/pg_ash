@@ -190,10 +190,81 @@ begin
   insert into ash.rollup_1m (ts, datid, samples, peak_backends, wait_counts, query_counts)
   values (v_start, v_datid, 48, 1, array[v_wait, 48], array[4201, 48]);
   v_before := pg_temp.invariant_calls('_hr_top_events');
-  perform ash.report(v_from, v_to);
+  v_rows := ash.report(v_from, v_to);
   v_calls := pg_temp.invariant_calls('_hr_top_events') - v_before;
-  assert v_calls = 7,
-    format('single-class report expected 7 _hr_top_events calls (5 worst + 2 IO pct), got %s', v_calls);
+  assert v_calls = 3,
+    format('single-class report expected 3 _hr_top_events calls (IO worst/p99/p999 only), got %s', v_calls);
+  assert v_rows #> '{top_queryids_worst1m,lock}' = '[]'::jsonb
+    and v_rows #> '{top_queryids_worst1m,ipc}' = '[]'::jsonb
+    and v_rows #> '{top_queryids_worst1m,lwlock}' = '[]'::jsonb
+    and v_rows #> '{top_queryids_worst1m,buffer}' = '[]'::jsonb,
+    format('zero-activity class keys must remain empty arrays in top_queryids_worst1m: %s', v_rows);
+
+  v_before := pg_temp.invariant_calls('_hr_top_queryids');
+  perform ash.report(v_from, v_to);
+  v_calls := pg_temp.invariant_calls('_hr_top_queryids') - v_before;
+  assert v_calls = 6,
+    format('single-class report expected 6 _hr_top_queryids calls (IO + total only), got %s', v_calls);
+
+  v_before := pg_temp.invariant_calls('_raw_ring_readable');
+  perform * from ash.status();
+  v_calls := pg_temp.invariant_calls('_raw_ring_readable') - v_before;
+  assert v_calls = 2,
+    format('status() expected 2 _raw_ring_readable calls (1 cached + 1 in _raw_oldest_sample), got %s', v_calls);
+
+  -- Wide empty-window chart() must skip bucket generation and return 0 rows cleanly.
+  assert (select count(*) from ash.chart(v_from - interval '20 days', v_from - interval '10 days',
+                                         bucket => interval '1 minute')) = 0,
+    'wide empty-window chart must return 0 rows';
+
+  -- Readers and rollup_minute must handle out-of-smallint and INT4_MIN wait markers without overflow.
+  truncate ash.sample, ash.rollup_1m;
+  insert into ash.sample (sample_ts, datid, active_count, data, slot) values
+    (v_start, v_datid, 1, array[-99999, 1, v_map], 0),
+    (v_start + 1, v_datid, 1, array[-2147483648, 1, v_map], 0);
+  assert (select count(*) from ash.samples(v_from, v_to, n => 10)) = 0,
+    'samples() must handle out-of-smallint and INT4_MIN wait markers without overflow';
+  assert (select count(*) from ash.top('query_id', v_from, v_to, n => 10)) = 0,
+    'top(query_id) must handle out-of-smallint and INT4_MIN wait markers without overflow';
+  assert ash._hr_top_queryids('IO', array[v_start], 10, 1) = array[]::text[],
+    '_hr_top_queryids() must handle out-of-smallint and INT4_MIN wait markers without overflow';
+  delete from ash.sample where sample_ts = v_start + 1;
+  update ash.config set last_rollup_1m_ts = v_start where singleton;
+  assert ash.rollup_minute(1) = 1,
+    'rollup_minute() must handle out-of-smallint wait markers without smallint overflow';
+  assert (select wait_counts from ash.rollup_1m where ts = v_start and datid = v_datid) = array[99999, 1],
+    'rollup_minute() must preserve out-of-smallint wait_id in int4[] wait_counts';
+
+  -- decode_sample() and _sample_data_is_valid() edge cases: INT4_MAX count overflow,
+  -- out-of-smallint wait_id, INT4_MIN marker, multi-D/non-1-based arrays, exact row order.
+  assert not ash._sample_data_is_valid(array[-1, 2147483647, 0]),
+    'INT4_MAX count must return false, not overflow';
+  assert not ash._sample_data_is_valid('{{-1,1,0},{-1,1,0}}'::integer[]),
+    '2D array must be rejected';
+  assert not ash._sample_data_is_valid('[0:2]={-1,1,0}'::integer[]),
+    'non-1-based array must be rejected';
+  assert (select count(*) from ash.decode_sample(array[-1, 2147483647, 0], 0::smallint)) = 0,
+    'decode_sample must reject INT4_MAX count without overflow';
+  assert (select count(*) from ash.decode_sample('{{-1,1,0},{-1,1,0}}'::integer[], 0::smallint)) = 0,
+    'decode_sample must reject 2D arrays';
+  assert (select count(*) from ash.decode_sample('[0:2]={-1,1,0}'::integer[], 0::smallint)) = 0,
+    'decode_sample must reject non-1-based arrays';
+  assert (select count(*) = 1 and count(wait_event) = 0 and count(query_id) = 0
+          from ash.decode_sample(array[-99999, 1, 0], 0::smallint)),
+    'decode_sample must handle out-of-smallint wait_id without overflow';
+  assert (select count(*) = 1 and count(wait_event) = 0 and count(query_id) = 0
+          from ash.decode_sample(array[-2147483648, 1, 0], 0::smallint)),
+    'decode_sample must handle INT4_MIN wait_id without overflow';
+  assert (
+    select array_agg(coalesce(wait_event, '<null>') || ':' || coalesce(query_id::text, '<null>'))
+    from ash.decode_sample(array[-v_wait, 2, v_map, 0], 0::smallint)
+  ) = array['IO:Invariant12:4212', 'IO:Invariant12:<null>'],
+    'decode_sample(data, slot) must preserve exact element order and NULL query_id';
+  assert (
+    select array_agg(coalesce(wait_event, '<null>') || ':' || coalesce(query_id::text, '<null>'))
+    from ash.decode_sample(array[-v_wait, 2, v_map, 0])
+  ) = array['IO:Invariant12:4212', 'IO:Invariant12:<null>'],
+    'decode_sample(data, NULL) must preserve exact element order and NULL query_id';
 
   assert cardinality(v_failures) = 0, array_to_string(v_failures, E'\n');
   raise notice 'reader invariant work budgets PASSED';

@@ -689,7 +689,8 @@ declare
   v_qid_idx int;
 begin
   v_len := array_length(data, 1);
-  if v_len is null or v_len < 3 or v_len > 100000 then
+  if v_len is null or array_ndims(data) <> 1 or array_lower(data, 1) <> 1
+     or v_len < 3 or v_len > 100000 then
     return false;
   end if;
 
@@ -708,7 +709,7 @@ begin
     end if;
     v_idx := v_idx + 1;
 
-    if v_idx + v_count - 1 > v_len then
+    if v_count > v_len - v_idx + 1 then
       return false;
     end if;
 
@@ -1157,6 +1158,7 @@ declare
   v_wait_events text[];
   v_backend_types text[];
   v_query_ids bigint[];
+  v_nonnull_qids bigint[];
   v_idx integer;
   v_wait_key text;
   v_datid_rec record;
@@ -1329,16 +1331,16 @@ begin
    * pg_class.reltuples — immediately accurate after TRUNCATE (reltuples
    * can remain stale or be -1 until autovacuum/ANALYZE catches up).
    */
-  if array_remove(v_query_ids, null) <> '{}' then
+  v_nonnull_qids := array_remove(v_query_ids, null);
+  if v_nonnull_qids <> '{}' then
     execute format(
       'insert into ash.query_map_%1$s (query_id) '
       'select distinct q.query_id '
       'from unnest($1::bigint[]) as q(query_id) '
-      'where q.query_id is not null '
-      '  and not exists (select 1 from ash.query_map_%1$s offset 49999 limit 1) '
+      'where not exists (select 1 from ash.query_map_%1$s offset 49999 limit 1) '
       'on conflict (query_id) do nothing',
       v_current_slot
-    ) using v_query_ids;
+    ) using v_nonnull_qids;
   end if;
 
   -- Per-database encoding from the captured snapshot. Build and insert encoded
@@ -1495,8 +1497,9 @@ begin
     return;
   end if;
 
-  -- Basic structure check: first element must be negative (wait_id marker).
-  if v_len < 3 or data[1] >= 0 then
+  -- Basic structure check: 1D 1-based array starting with a negative wait_id.
+  if array_ndims(data) <> 1 or array_lower(data, 1) <> 1
+     or v_len < 3 or data[1] is null or data[1] >= 0 then
     raise warning 'ash.decode_sample: invalid data array';
     return;
   end if;
@@ -1530,7 +1533,7 @@ begin
     end if;
     v_idx := v_idx + 1;
 
-    if v_idx + v_count - 1 > v_len then
+    if v_count > v_len - v_idx + 1 then
       raise warning
         'ash.decode_sample: not enough query_ids for count % at position %',
         v_count, v_idx;
@@ -1554,7 +1557,7 @@ begin
       select
         data_idx,
         backend.n as backend_n,
-        (-data[data_idx])::smallint as wait_id,
+        -(data[data_idx]::bigint) as wait_id,
         data[data_idx + 2 + backend.n] as map_id
       from generate_subscripts(data, 1) as data_idx
       cross join lateral generate_series(0, data[data_idx + 1] - 1) as backend(n)
@@ -1587,7 +1590,7 @@ begin
       select
         data_idx,
         backend.n as backend_n,
-        (-data[data_idx])::smallint as wait_id,
+        -(data[data_idx]::bigint) as wait_id,
         data[data_idx + 2 + backend.n] as map_id
       from generate_subscripts(data, 1) as data_idx
       cross join lateral generate_series(0, data[data_idx + 1] - 1) as backend(n)
@@ -3884,6 +3887,7 @@ declare
   v_rollup_1h_oldest int4;
   v_rollup_1h_newest int4;
   v_in_recovery bool := ash._in_recovery();
+  v_raw_readable bool := ash._raw_ring_readable();
 begin
   if v_in_recovery then
     raise notice
@@ -3895,28 +3899,18 @@ begin
   -- Get config
   select * into v_config from ash.config where singleton;
 
-  -- Last sample timestamp
-  /*
-   * status() must keep working on a standby with an unlogged ring — it is
-   * the documented place to look when pg_ash misbehaves, and node role is
-   * one of the rows it reports.
-   */
-  if ash._raw_ring_readable() then
-    select max(sample_ts) into v_last_sample_ts from ash.sample;
-  else
-    v_last_sample_ts := null;
-  end if;
-
-  -- Samples in current partition / total (single scan; both unreadable on an
-  -- unlogged ring during recovery — report them as unknown, not as zero,
-  -- so nobody mistakes "cannot read" for "no samples").
-  if ash._raw_ring_readable() then
+  -- Last sample timestamp and partition counts (single scan; all unreadable on
+  -- an unlogged ring during recovery — report them as unknown, not as zero, so
+  -- nobody mistakes "cannot read" for "no samples").
+  if v_raw_readable then
     select
+      max(sample_ts),
       count(*) filter (where slot = v_config.current_slot),
       count(*)
-    into v_samples_current, v_samples_total
+    into v_last_sample_ts, v_samples_current, v_samples_total
     from ash.sample;
   else
+    v_last_sample_ts := null;
     v_samples_current := null;
     v_samples_total := null;
   end if;
@@ -3991,7 +3985,7 @@ begin
    * stable too — time_since_last_sample must not silently disappear — so
    * scrapers see a changed value rather than a missing metric.
    */
-  if not ash._raw_ring_readable() then
+  if not v_raw_readable then
     metric := 'last_sample_ts';
     value := 'unknown (unlogged ring, in recovery)';
     return next;
@@ -4080,14 +4074,24 @@ begin
    */
   metric := 'raw_retention_start';
   value := case
-    when not ash._raw_ring_readable() then 'unknown (unlogged ring, in recovery)'
+    when not v_raw_readable then 'unknown (unlogged ring, in recovery)'
     else coalesce(ash._raw_retention_start()::text, 'no samples')
   end;
   return next;
   metric := 'rollup_1m_retention_start';
-  value := coalesce(ash._rollup_1m_retention_start()::text, 'no rollups'); return next;
+  value := coalesce(
+    case when v_rollup_1m_oldest is not null
+         then ash.ts_to_timestamptz(v_rollup_1m_oldest)::text end,
+    'no rollups'
+  );
+  return next;
   metric := 'rollup_1h_retention_start';
-  value := coalesce(ash._rollup_1h_retention_start()::text, 'no rollups'); return next;
+  value := coalesce(
+    case when v_rollup_1h_oldest is not null
+         then ash.ts_to_timestamptz(v_rollup_1h_oldest)::text end,
+    'no rollups'
+  );
+  return next;
 
   /*
    * Epoch overflow horizon (issue #37): sample_ts is int4 seconds since
@@ -4563,7 +4567,7 @@ begin
         sample_row.sample_ts,
         sample_row.active_count,
         sample_row.slot,
-        (-sample_row.data[data_idx])::smallint as wait_id,
+        -(sample_row.data[data_idx]::bigint) as wait_id,
         sample_row.data[data_idx + 2 + backend.n] as map_id
       from ash.sample as sample_row
       cross join generate_subscripts(sample_row.data, 1) as data_idx
@@ -5714,7 +5718,7 @@ begin
       ),
       groups as (
         select raw_rows.mts,
-               (-raw_rows.data[data_idx])::int as wait_id,
+               -(raw_rows.data[data_idx]::bigint) as wait_id,
                least(
                  raw_rows.data[data_idx + 1],
                  array_length(raw_rows.data, 1) - data_idx - 1
@@ -5760,7 +5764,7 @@ begin
       expanded as (
         select raw_rows.mts,
                raw_rows.slot,
-               (-raw_rows.data[data_idx])::int as wait_id,
+               -(raw_rows.data[data_idx]::bigint) as wait_id,
                raw_rows.data[data_idx + 2 + backend.n] as map_id
         from raw_rows
         cross join generate_subscripts(raw_rows.data, 1) as data_idx
@@ -6515,7 +6519,7 @@ begin
       with groups as (
         select (sample_row.sample_ts / 60) * 60 as mts,
                sample_row.datid,
-               (-sample_row.data[data_idx])::int as wait_id,
+               -(sample_row.data[data_idx]::bigint) as wait_id,
                least(
                  sample_row.data[data_idx + 1],
                  array_length(sample_row.data, 1) - data_idx - 1
@@ -6569,7 +6573,7 @@ begin
       select (sample_row.sample_ts / 60) * 60 as mts,
              sample_row.slot,
              sample_row.datid,
-             (-sample_row.data[data_idx])::int as wait_id,
+             -(sample_row.data[data_idx]::bigint) as wait_id,
              sample_row.data[data_idx + 2 + backend.n] as map_id
       from ash.sample as sample_row
       cross join generate_subscripts(sample_row.data, 1) as data_idx
@@ -7281,21 +7285,24 @@ begin
           v_pgss_schema,
           replace(
             replace(
-              replace(
-                replace(
+              regexp_replace(
+                regexp_replace(
                   regexp_replace(
                     ash._pgss_query_text_sql(),
                     '^\s*select\s+',
-                    'select req.req_qid, req.req_dbid, '
+                    'select req.req_qid, req.req_dbid, ',
+                    'i'
                   ),
-                  ' from %I.pg_stat_statements ',
+                  '\s+from\s+%I\.pg_stat_statements\s+',
                   ' from distinct_req as req '
                   'join pgss_slice '
                   '  on pgss_slice.queryid = req.req_qid '
-                  ' and pgss_slice.dbid = req.req_dbid '
+                  ' and pgss_slice.dbid = req.req_dbid ',
+                  'i'
                 ),
-                ' having ',
-                ' group by req.req_qid, req.req_dbid having '
+                '\s+having\s+',
+                ' group by req.req_qid, req.req_dbid having ',
+                'i'
               ),
               '$2', 'req.req_qid'
             ),
@@ -7842,7 +7849,7 @@ begin
     select
       sample_row.sample_ts, sample_row.slot, sample_row.datid,
       sample_row.active_count,
-      (-sample_row.data[data_idx])::smallint as wait_id,
+      -(sample_row.data[data_idx]::bigint) as wait_id,
       sample_row.data[data_idx + 2 + backend.n] as map_id
     from ash.sample as sample_row
     cross join generate_subscripts(sample_row.data, 1) as data_idx
@@ -7941,21 +7948,24 @@ begin
           v_pgss_schema,
           replace(
             replace(
-              replace(
-                replace(
+              regexp_replace(
+                regexp_replace(
                   regexp_replace(
                     ash._pgss_query_text_sql(),
                     '^\s*select\s+',
-                    'select req.req_qid, req.req_dbid, '
+                    'select req.req_qid, req.req_dbid, ',
+                    'i'
                   ),
-                  ' from %I.pg_stat_statements ',
+                  '\s+from\s+%I\.pg_stat_statements\s+',
                   ' from distinct_req as req '
                   'join pgss_slice '
                   '  on pgss_slice.queryid = req.req_qid '
-                  ' and pgss_slice.dbid = req.req_dbid '
+                  ' and pgss_slice.dbid = req.req_dbid ',
+                  'i'
                 ),
-                ' having ',
-                ' group by req.req_qid, req.req_dbid having '
+                '\s+having\s+',
+                ' group by req.req_qid, req.req_dbid having ',
+                'i'
               ),
               '$2', 'req.req_qid'
             ),
@@ -8074,7 +8084,7 @@ set search_path = pg_catalog, ash
 as $$
   with expanded as (
     select sample_row.slot,
-           (-sample_row.data[data_idx])::int as wait_id,
+           -(sample_row.data[data_idx]::bigint) as wait_id,
            sample_row.data[data_idx + 2 + backend.n] as map_id
     from ash.sample as sample_row
     cross join generate_subscripts(sample_row.data, 1) as data_idx
@@ -8177,6 +8187,7 @@ declare
   v_tot_worst numeric := 0;
   v_tot_p99 numeric := 0;
   v_tot_p999 numeric := 0;
+  v_tot_has_activity boolean := false;
   /*
    * total-series own extreme minutes (drive total worst1m/p99/p999 and the
    * top_queryids_*.total windows).
@@ -8338,6 +8349,7 @@ begin
         series_grid.k,
         series_grid.t,
         series_grid.ord,
+        coalesce(max(series_grid.aas), 0) > 0 as has_activity,
         round(coalesce(avg(series_grid.aas), 0), 2) as cavg,
         round(coalesce(max(series_grid.aas), 0), 2) as cworst,
         round(coalesce(
@@ -8378,6 +8390,7 @@ begin
     select
       a.k,
       a.t,
+      a.has_activity,
       a.cavg,
       a.cworst,
       a.cp99,
@@ -8395,6 +8408,7 @@ begin
       v_p999_mins int4[] := v_class.p999_mins;
     begin
       if v_class.k = 'total' then
+        v_tot_has_activity := v_class.has_activity;
         v_tot_avg := v_class.cavg;
         v_tot_worst := v_class.cworst;
         v_tot_p99 := v_class.cp99;
@@ -8413,7 +8427,8 @@ begin
          */
         if v_class.k <> 'cpu' then
           v_te_w := v_te_w || jsonb_build_object(v_class.k,
-            to_jsonb(ash._hr_top_events(v_class.t, array[v_class.worst_min], n, v_si)));
+            case when not v_class.has_activity then '[]'::jsonb
+                 else to_jsonb(ash._hr_top_events(v_class.t, array[v_class.worst_min], n, v_si)) end);
           v_te_9 := v_te_9 || jsonb_build_object(v_class.k,
             case when cardinality(v_p99_mins) = 0 then '[]'::jsonb
                  else to_jsonb(ash._hr_top_events(v_class.t, v_p99_mins, n, v_si)) end);
@@ -8429,8 +8444,9 @@ begin
            */
           if v_raw_min is not null and v_class.worst_min >= v_raw_min then
             v_tq_w := v_tq_w || jsonb_build_object(v_class.k,
-              to_jsonb(
-                ash._hr_top_queryids(v_class.t, array[v_class.worst_min], n, v_si)));
+              case when not v_class.has_activity then '[]'::jsonb
+                   else to_jsonb(
+                     ash._hr_top_queryids(v_class.t, array[v_class.worst_min], n, v_si)) end);
           end if;
           if v_raw_min is not null then
             v_p99_mins := array(
@@ -8475,7 +8491,8 @@ begin
   if v_raw_min is not null then
     if v_tworst_min >= v_raw_min then
       v_tq_w := v_tq_w || jsonb_build_object('total',
-        to_jsonb(ash._hr_top_queryids(null, array[v_tworst_min], n, v_si)));
+        case when not v_tot_has_activity then '[]'::jsonb
+             else to_jsonb(ash._hr_top_queryids(null, array[v_tworst_min], n, v_si)) end);
     end if;
     v_t99_mins := array(select m from unnest(v_t99_mins) m where m >= v_raw_min);
     v_t999_mins := array(select m from unnest(v_t999_mins) m where m >= v_raw_min);
@@ -8711,10 +8728,15 @@ begin
     ),
     buckets as (
       select bucket_series.ts::int4 as bstart
-      from generate_series(
+      from series
+      cross join scale
+      cross join lateral generate_series(
         ((v_start_ts / v_bucket_secs) * v_bucket_secs)::bigint,
         (v_end_ts - 1)::bigint, v_bucket_secs
       ) as bucket_series(ts)
+      where series.top_events is not null
+        and scale.max_aas is not null
+        and scale.max_aas > 0
     ),
     per_bucket as (
       select buckets.bstart,
@@ -8740,9 +8762,6 @@ begin
     from per_bucket
     cross join series
     cross join scale
-    where series.top_events is not null
-      and scale.max_aas is not null
-      and scale.max_aas > 0
     order by per_bucket.bstart
   loop
     if not v_legend_emitted then
