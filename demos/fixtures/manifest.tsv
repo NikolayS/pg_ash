@@ -1,8 +1,8 @@
-status	89460926a59d2b5ef88e1d7c5193655321f9a9736027f9a9aa1c128172694e6f	Collection settings
-periods	61eb1edd5c63b3555b9ab1a1a0c7ea13aaa234515ff6a0a9b1e7b281dd838015	Available history
-chart	744584eae71686d653c4dc818198dee734c072613bc73ce7609fd5d65f1708ed	1. When did load rise?
-top_event	3c923e966c37832bfd31d402ff9cb0c841d1f46894b698bba622c3682a03ea23	2. What were sessions waiting for?
-top_query	58e5cb08d27c450f3af14272580e743e341a40fe7c51777f9d71adb5673fe505	3. Which statements experienced this wait?
-compare	ed389bfee35b997081e6be3e88a6e16cd1ac7df68fb222868eef109fe06dc20a	4. What changed from the baseline?
-summary	7525935848aa8feabd2f41dd14ef61a7351b0a88c4e627a82d4651803aea4ebb	ash.summary() — the one-paragraph verdict
-report	918cc0ec302caf8e016206eb98d6f05ad46b71ba68ebd012f7e5d6f119a57864	ash.report() — hand this to an LLM
+status	d5d1b41353f33b1b32ed534ac734e6c95eb1ce7b2fb27964c5410550b541a8ba	Collection settings
+periods	59fe173ebce205e388f4117e9d9179104ff6f920fe3de7118cd456e10ee713d3	Available history
+chart	7dbdc3d1ff83f55b37c76c333d08f0a8333843ca4efacbf7869e814cf9f44cd3	1. When did load rise?
+top_event	7f7f33f279dc6dbf22ce264d54662e6e7c3e97b3257a28df4cc013358bf768b9	2. What were sessions waiting for?
+top_query	0faaf335af0511977ec9fa13c3c62a1c72df6549c044c7788288e52bdded6caf	3. Which statements experienced this wait?
+compare	160e4b48cb2bea272895f8b0b26490dc5864b9ebed85a2a93c4c1f93fb9c4047	4. What changed from the baseline?
+summary	94d8ba0a457925bcae7edc3e852036c6a486320f6865136382ebfadc129aabc6	ash.summary() — the one-paragraph verdict
+report	5513c9689252709375c6a1dd90f0fd25f98ea636b4c9be3113467cd63fe8608c	ash.report() — hand this to an LLM
