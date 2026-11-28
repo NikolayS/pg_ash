@@ -85,7 +85,7 @@ begin
     end loop;
   end loop;
 
-  -- A transactional template change must reach all three execution paths.
+  -- A transactional template change must reach all four execution paths.
   -- This catches a reader retaining a private copy of the attribution SQL.
   v_template := replace(v_template, 'min(query) filter (where queryid = $2)',
     '(''shared-template:'' || min(query) filter (where queryid = $2))');
@@ -98,6 +98,10 @@ begin
   assert v_text = left(v_expected, 80), 'samples must consume the shared template';
   select query_text into strict v_text from ash.top('query_id', v_from, v_from + interval '1 minute');
   assert v_text = left(v_expected, 100), 'top must consume the shared template';
+  select query_text into strict v_text
+  from ash.compare(v_from, v_from + interval '1 minute', v_from, v_from + interval '1 minute',
+                   dimension => 'query_id');
+  assert v_text = left(v_expected, 100), 'compare must consume the shared template';
   raise notice 'PASS: exact 80/100 limits, invoker grants, and all template consumers';
 end;
 $$;

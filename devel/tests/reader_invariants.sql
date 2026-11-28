@@ -186,6 +186,82 @@ begin
   v_calls := pg_temp.invariant_calls('top') - v_before;
   assert v_calls = 3, format('summary expected 3 top calls, got %s', v_calls);
 
+  -- top() must compute coverage buckets directly without _grain_counts() array decodes.
+  v_before := pg_temp.invariant_calls('_grain_counts');
+  perform * from ash.top('wait_event', v_from, v_to, n => 20);
+  v_calls := pg_temp.invariant_calls('_grain_counts') - v_before;
+  assert v_calls = 0, format('top() expected 0 _grain_counts calls, got %s', v_calls);
+
+  -- Dimensional compare() must skip ash.aas() and _grain_counts() completely,
+  -- and skip _grain_by() when both windows are uncovered or n <= 0.
+  v_before := pg_temp.invariant_calls('aas');
+  perform * from ash.compare(v_from, v_to, v_from, v_to, dimension => 'wait_event', n => 10);
+  v_calls := pg_temp.invariant_calls('aas') - v_before;
+  assert v_calls = 0, format('dimensional compare() expected 0 aas calls, got %s', v_calls);
+
+  v_before := pg_temp.invariant_calls('_grain_counts');
+  perform * from ash.compare(v_from, v_to, v_from, v_to, dimension => 'wait_event', n => 10);
+  v_calls := pg_temp.invariant_calls('_grain_counts') - v_before;
+  assert v_calls = 0, format('dimensional compare() expected 0 _grain_counts calls, got %s', v_calls);
+
+  v_before := pg_temp.invariant_calls('_grain_by');
+  perform * from ash.compare(v_from - interval '20 days', v_from - interval '19 days',
+                             v_from - interval '18 days', v_from - interval '17 days',
+                             dimension => 'wait_event', n => 10);
+  v_calls := pg_temp.invariant_calls('_grain_by') - v_before;
+  assert v_calls = 0, format('uncovered compare() expected 0 _grain_by calls, got %s', v_calls);
+
+  v_before := pg_temp.invariant_calls('_grain_by');
+  perform * from ash.compare(v_from, v_to, v_from, v_to, dimension => 'wait_event', n => 0);
+  v_calls := pg_temp.invariant_calls('_grain_by') - v_before;
+  assert v_calls = 0, format('compare(n=0) expected 0 _grain_by calls, got %s', v_calls);
+
+  -- ash._bar() edge cases: pct > max_pct clamping, pct = 0, NULL max_pct, width bounds.
+  assert ash._bar('IO:DataFileRead', 150, 100, 8, false) = '████████    150%',
+    format('bar pct > max_pct clamping failed: %s', ash._bar('IO:DataFileRead', 150, 100, 8, false));
+  assert ash._bar('IO:DataFileRead', 0, 100, 8, false) = '█             0%',
+    format('bar pct = 0 failed: %s', ash._bar('IO:DataFileRead', 0, 100, 8, false));
+  assert ash._bar('IO:DataFileRead', 50, 0, 8, false) = '█            50%',
+    format('bar max_pct = 0 failed: %s', ash._bar('IO:DataFileRead', 50, 0, 8, false));
+
+  -- ash.rollup_hour() must use UTC hour boundaries even under non-integer-hour server timezones.
+  for v_guc in select unnest(array['Asia/Kolkata', 'Asia/Kathmandu', 'America/St_Johns']) loop
+    perform set_config('TimeZone', v_guc, true);
+    truncate ash.rollup_1m, ash.rollup_1h;
+    insert into ash.rollup_1m (ts, datid, samples, peak_backends, wait_counts, query_counts)
+    values (ash.ts_from_timestamptz(date_trunc('hour', now(), 'UTC') - interval '1 hour'),
+            v_datid, 60, 1, array[v_wait, 60], array[4201, 60]),
+           (ash.ts_from_timestamptz(date_trunc('hour', now(), 'UTC')),
+            v_datid, 60, 1, array[v_wait, 60], array[4201, 60]);
+    update ash.config
+    set last_rollup_1h_ts = ash.ts_from_timestamptz(date_trunc('hour', now(), 'UTC') - interval '1 hour'),
+        last_rollup_1m_ts = ash.ts_from_timestamptz(date_trunc('hour', now(), 'UTC') + interval '1 hour')
+    where singleton;
+    assert ash.rollup_hour() = 1,
+      format('rollup_hour() under %s must seal only the completed UTC hour', v_guc);
+    assert (select count(*) = 1
+              and min(ts) = ash.ts_from_timestamptz(date_trunc('hour', now(), 'UTC') - interval '1 hour')
+            from ash.rollup_1h),
+      format('rollup_hour() under %s must not seal the current UTC hour', v_guc);
+  end loop;
+  perform set_config('TimeZone', 'UTC', true);
+  update ash.config set last_rollup_1m_ts = null, last_rollup_1h_ts = null where singleton;
+
+  -- rollup_1h_minutes near INT4_MIN / INT4_MAX must not overflow int4 arithmetic.
+  truncate ash.rollup_1h;
+  assert (select count(*) from ash._grain_counts(-2147483648, -2147480000, 'rollup_1h_minutes')) = 0,
+    '_grain_counts(rollup_1h_minutes) near INT4_MIN must not overflow';
+  assert (select count(*) from ash._grain_by(-2147483648, -2147480000, 'rollup_1h_minutes', 'database')) = 0,
+    '_grain_by(rollup_1h_minutes) near INT4_MIN must not overflow';
+  insert into ash.rollup_1h (ts, datid, samples, peak_backends, wait_counts, query_counts, minute_counts)
+  values (2147482800, v_datid, 60, 1, array[v_wait, 60], '{}'::int8[],
+          array[60] || array_fill(null::int4, array[59]));
+  assert (select count(*) = 1 from ash._grain_counts(2147482800, 2147483647, 'rollup_1h_minutes')),
+    '_grain_counts(rollup_1h_minutes) near INT4_MAX must not overflow';
+  assert (select count(*) = 1 from ash._grain_by(2147482800, 2147483647, 'rollup_1h_minutes', 'database')),
+    '_grain_by(rollup_1h_minutes) near INT4_MAX must not overflow';
+  truncate ash.rollup_1h;
+
   truncate ash.rollup_1m;
   insert into ash.rollup_1m (ts, datid, samples, peak_backends, wait_counts, query_counts)
   values (v_start, v_datid, 48, 1, array[v_wait, 48], array[4201, 48]);

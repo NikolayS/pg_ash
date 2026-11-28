@@ -160,7 +160,7 @@ begin
     assert v_rows = 0 and v_after - v_before = 0,
       format('%s samples(n=0): expected 0 pgss scans, got %s', v_mode, v_after - v_before);
 
-    -- compare(..., dimension => 'query_id'): at most 2 scans (1 per window, was 27).
+    -- compare(..., dimension => 'query_id'): exactly 1 batched scan across both windows (was 27).
     select coalesce(sum(calls), 0) into v_before
     from pg_stat_xact_user_functions where funcid = 'pg_temp.pgss_scan()'::regprocedure;
     select count(*), count(query_text) into v_rows, v_matched
@@ -169,8 +169,20 @@ begin
                      dimension => 'query_id', n => 10);
     select coalesce(sum(calls), 0) into v_after
     from pg_stat_xact_user_functions where funcid = 'pg_temp.pgss_scan()'::regprocedure;
-    assert v_rows = 10 and v_matched = 10 and v_after - v_before <= 2,
+    assert v_rows = 10 and v_matched = 10 and v_after - v_before = 1,
       format('%s compare(query_id): rows=%s matched=%s scans=%s', v_mode, v_rows, v_matched, v_after - v_before);
+
+    -- compare(..., dimension => 'query_id', n => 0): 0 pgss scans.
+    select coalesce(sum(calls), 0) into v_before
+    from pg_stat_xact_user_functions where funcid = 'pg_temp.pgss_scan()'::regprocedure;
+    select count(*) into v_rows
+    from ash.compare(v_from, v_from + interval '1 minute',
+                     v_w2_from, v_w2_from + interval '1 minute',
+                     dimension => 'query_id', n => 0);
+    select coalesce(sum(calls), 0) into v_after
+    from pg_stat_xact_user_functions where funcid = 'pg_temp.pgss_scan()'::regprocedure;
+    assert v_rows = 0 and v_after - v_before = 0,
+      format('%s compare(n=0): expected 0 pgss scans, got %s', v_mode, v_after - v_before);
   end loop;
 
   -- Mixed row types: single-DB key + cross-DB ambiguous key (v_datid IS NULL)
@@ -246,7 +258,7 @@ begin
                    dimension => 'query_id', n => 10);
   select coalesce(sum(calls), 0) into v_after
   from pg_stat_xact_user_functions where funcid = 'pg_temp.pgss_scan()'::regprocedure;
-  assert v_rows = 10 and v_matched = 10 and v_after - v_before = 2,
+  assert v_rows = 10 and v_matched = 10 and v_after - v_before = 1,
     format('bulk compare(500 keys): rows=%s matched=%s scans=%s', v_rows, v_matched, v_after - v_before);
 
   raise notice 'PASS: batched pg_stat_statements scan counts and edge cases (#318)';
@@ -254,7 +266,7 @@ end;
 $$;
 
 -- Case-insensitive / whitespace-tolerant batch template rewrite: uppercase SQL
--- keywords in ash._pgss_query_text_sql() must still work for top() and samples().
+-- keywords in ash._pgss_query_text_sql() must still work for top(), samples(), and compare().
 create or replace function ash._pgss_query_text_sql()
 returns text
 language sql
@@ -272,8 +284,10 @@ $$;
 do $$
 declare
   v_from timestamptz := date_trunc('minute', now()) - interval '2 minutes';
+  v_w2_from timestamptz := date_trunc('minute', now()) - interval '1 minute';
   v_top_matched int;
   v_samples_matched int;
+  v_compare_matched int;
 begin
   select count(*) filter (where query_text = format('select %s as bulk_q', key))
     into v_top_matched
@@ -286,6 +300,14 @@ begin
   from ash.samples(v_from, v_from + interval '1 minute', n => 5);
   assert v_samples_matched = 5,
     format('uppercase template rewrite samples(): expected 5 matched, got %s', v_samples_matched);
+
+  select count(*) filter (where query_text = format('select %s as bulk_q', key))
+    into v_compare_matched
+  from ash.compare(v_from, v_from + interval '1 minute',
+                   v_w2_from, v_w2_from + interval '1 minute',
+                   dimension => 'query_id', n => 5);
+  assert v_compare_matched = 5,
+    format('uppercase template rewrite compare(): expected 5 matched, got %s', v_compare_matched);
   raise notice 'PASS: case-insensitive batch template rewrite (#318)';
 end;
 $$;
@@ -340,6 +362,17 @@ begin
   from pg_stat_xact_user_functions where funcid = 'ash._pgss_schema()'::regprocedure;
   assert v_rows = 5 and v_text_rows = 0 and v_after - v_before = 1,
     format('degraded samples: rows=%s text_rows=%s schema_calls=%s', v_rows, v_text_rows, v_after - v_before);
+
+  select coalesce(sum(calls), 0) into v_before
+  from pg_stat_xact_user_functions where funcid = 'ash._pgss_schema()'::regprocedure;
+  select count(*), count(query_text) into v_rows, v_text_rows
+  from ash.compare(v_from, v_from + interval '1 minute',
+                   v_from, v_from + interval '1 minute',
+                   dimension => 'query_id', n => 5);
+  select coalesce(sum(calls), 0) into v_after
+  from pg_stat_xact_user_functions where funcid = 'ash._pgss_schema()'::regprocedure;
+  assert v_rows = 5 and v_text_rows = 0 and v_after - v_before = 1,
+    format('degraded compare: rows=%s text_rows=%s schema_calls=%s', v_rows, v_text_rows, v_after - v_before);
 
   raise notice 'PASS: degraded pg_stat_statements failure runs once and returns NULL (#318)';
 end;
