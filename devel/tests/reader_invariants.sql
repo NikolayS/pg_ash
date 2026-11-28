@@ -225,6 +225,10 @@ begin
     format('bar max_pct = 0 failed: %s', ash._bar('IO:DataFileRead', 50, 0, 8, false));
 
   -- ash.rollup_hour() must use UTC hour boundaries even under non-integer-hour server timezones.
+  -- Structural check covers all wall-clock minutes (including :00-:14 UTC).
+  assert lower(pg_get_functiondef('ash.rollup_hour()'::regprocedure))
+           like '%date_trunc(''hour'', now(), ''utc'')%',
+    'ash.rollup_hour() must compute UTC hour boundary via date_trunc(..., ''UTC'')';
   for v_guc in select unnest(array['Asia/Kolkata', 'Asia/Kathmandu', 'America/St_Johns']) loop
     perform set_config('TimeZone', v_guc, true);
     truncate ash.rollup_1m, ash.rollup_1h;
@@ -304,12 +308,11 @@ begin
     'top(query_id) must handle out-of-smallint and INT4_MIN wait markers without overflow';
   assert ash._hr_top_queryids('IO', array[v_start], 10, 1) = array[]::text[],
     '_hr_top_queryids() must handle out-of-smallint and INT4_MIN wait markers without overflow';
-  delete from ash.sample where sample_ts = v_start + 1;
   update ash.config set last_rollup_1m_ts = v_start where singleton;
   assert ash.rollup_minute(1) = 1,
-    'rollup_minute() must handle out-of-smallint wait markers without smallint overflow';
+    'rollup_minute() must handle out-of-smallint and INT4_MIN wait markers without overflow';
   assert (select wait_counts from ash.rollup_1m where ts = v_start and datid = v_datid) = array[99999, 1],
-    'rollup_minute() must preserve out-of-smallint wait_id in int4[] wait_counts';
+    'rollup_minute() must preserve out-of-smallint wait_id and skip unrepresentable INT4_MIN marker';
 
   -- decode_sample() and _sample_data_is_valid() edge cases: INT4_MAX count overflow,
   -- out-of-smallint wait_id, INT4_MIN marker, multi-D/non-1-based arrays, exact row order.

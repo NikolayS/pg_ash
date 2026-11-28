@@ -40,10 +40,11 @@ begin
       select ash.ts_from_timestamptz(v_from) + i, v_datid, 1,
              array[-v_wait, 1, v_map_ids[1 + i % (v_size / 4)]], v_slot
       from generate_series(0, v_size - 1) as g(i);
-      foreach v_reader in array array['samples', 'top'] loop
-        v_sql := case when v_reader = 'samples'
-          then 'select * from ash.samples($1, $2, n => 1000)'
-          else 'select * from ash.top(''query_id'', $1, $2, n => 1000)' end;
+      foreach v_reader in array array['samples', 'top', 'compare'] loop
+        v_sql := case v_reader
+          when 'samples' then 'select * from ash.samples($1, $2, n => 1000)'
+          when 'top' then 'select * from ash.top(''query_id'', $1, $2, n => 1000)'
+          else 'select * from ash.compare($1, $2, $1, $2, dimension => ''query_id'', n => 1000)' end;
         select coalesce(sum(calls), 0) into v_before
         from pg_stat_xact_user_functions where funcid = 'ash._pgss_schema()'::regprocedure;
         select coalesce(sum(calls), 0) into v_template_before

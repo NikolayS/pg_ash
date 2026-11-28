@@ -81,6 +81,11 @@ begin
       select query_text into strict v_text from ash.top('query_id', v_from, v_from + interval '1 minute');
       assert v_text = left(v_expected, 100) and length(v_text) = 100,
         format('top text differs for %s %s', v_role, v_mode);
+      select query_text into strict v_text
+      from ash.compare(v_from, v_from + interval '1 minute', v_from, v_from + interval '1 minute',
+                       dimension => 'query_id');
+      assert v_text = left(v_expected, 100) and length(v_text) = 100,
+        format('compare text differs for %s %s', v_role, v_mode);
       execute 'reset role';
     end loop;
   end loop;
@@ -117,25 +122,79 @@ select set_config('pg_ash.install_in_migration_transaction', pg_current_xact_id(
 create role ash_template_partial;
 grant usage on schema ash to ash_template_partial;
 grant execute on function ash._pgss_schema(), ash._pgss_query_text(bigint,integer,oid) to ash_template_partial;
+create role ash_template_partial_compare;
+grant usage on schema ash to ash_template_partial_compare;
+grant select on ash.config, ash.sample, ash.wait_event_map, ash.query_map_all, ash.rollup_1m, ash.rollup_1h
+  to ash_template_partial_compare;
+grant execute on function
+  ash.compare(timestamptz,timestamptz,timestamptz,timestamptz,text,int,text,text,bigint,name,interval),
+  ash._sample_interval_secs(),
+  ash._pick_source_agg(timestamptz,timestamptz),
+  ash._pick_source(timestamptz),
+  ash._raw_oldest_sample(),
+  ash._raw_retention_start(),
+  ash._raw_ring_readable(),
+  ash._in_recovery(),
+  ash._active_slots(),
+  ash._active_slots_for_at(timestamptz,timestamptz),
+  ash._rollup_1m_retention_start(),
+  ash._rollup_1h_retention_start(),
+  ash.ts_from_timestamptz(timestamptz),
+  ash.ts_to_timestamptz(int4),
+  ash.epoch(),
+  ash._grain_by(int4,int4,text,text,text,text,bigint,name),
+  ash._pgss_schema()
+  to ash_template_partial_compare;
 set local role ash_template_partial;
 select 7911 as ash_template_partial_fixture;
 reset role;
+set local role ash_template_partial_compare;
+select 7912 as ash_template_partial_compare_fixture;
+reset role;
+truncate ash.sample, ash.rollup_1m, ash.rollup_1h;
+update ash.config set sample_interval = interval '1 second';
 \ir ../sql/ash-install.sql
 do $$
 declare
   v_qid bigint;
+  v_cmp_qid bigint;
+  v_map int;
+  v_slot smallint := ash.current_slot();
+  v_wait smallint := ash._register_wait('active', 'CPU*', 'CPU*');
+  v_from timestamptz := date_trunc('minute', now(), 'UTC') - interval '1 minute';
   v_schema text := ash._pgss_schema();
   v_db oid := (select oid from pg_database where datname=current_database());
+  v_txt text;
 begin
   execute format('select queryid from %I.pg_stat_statements where userid=$1 and query=$2', v_schema)
     into strict v_qid using 'ash_template_partial'::regrole::oid, 'select $1 as ash_template_partial_fixture';
+  execute format('select queryid from %I.pg_stat_statements where userid=$1 and query=$2', v_schema)
+    into strict v_cmp_qid using 'ash_template_partial_compare'::regrole::oid,
+    'select $1 as ash_template_partial_compare_fixture';
+  execute format('insert into ash.query_map_%s (query_id) values ($1) '
+    'on conflict (query_id) do update set query_id = excluded.query_id returning id', v_slot)
+    into v_map using v_cmp_qid;
+  insert into ash.sample (sample_ts, datid, active_count, data, slot)
+  values (ash.ts_from_timestamptz(v_from), v_db, 1, array[-v_wait, 1, v_map], v_slot);
+
   execute 'set local role ash_template_partial';
   assert ash._pgss_query_text(v_qid,80,v_db) = 'select $1 as ash_template_partial_fixture',
     'partial helper grant must retain real text after reapply';
   execute 'reset role';
   assert not has_function_privilege('ash_template_partial','ash.take_sample()','execute');
   assert not has_table_privilege('ash_template_partial','ash.sample','select');
-  raise notice 'PASS: partial helper grants retain exact text without unrelated privileges';
+
+  execute 'set local role ash_template_partial_compare';
+  select query_text into strict v_txt
+  from ash.compare(v_from, v_from + interval '1 minute', v_from, v_from + interval '1 minute',
+                   dimension => 'query_id');
+  assert v_txt = 'select $1 as ash_template_partial_compare_fixture',
+    format('partial compare grant must receive _pgss_query_text_sql after reapply, got %L', v_txt);
+  execute 'reset role';
+  assert not has_function_privilege('ash_template_partial_compare','ash.take_sample()','execute');
+  assert not has_function_privilege('ash_template_partial_compare',
+    'ash.top(text,timestamptz,timestamptz,text,text,bigint,name,int,interval,text)','execute');
+  raise notice 'PASS: partial helper and compare grants retain exact text without unrelated privileges';
 end;
 $$;
 rollback;

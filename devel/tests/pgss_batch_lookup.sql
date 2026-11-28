@@ -216,8 +216,32 @@ begin
   assert v_rows = 1 and v_matched = 0 and v_after - v_before = 0,
     format('ambiguous-only top: rows=%s matched=%s scans=%s', v_rows, v_matched, v_after - v_before);
 
-  -- Large key set (500 distinct queries, matching compare()'s unbounded top() calls):
-  -- must stay single-scan per top() call and join via Hash Join (not O(K^2)).
+  -- Window-2-only key (absent in Window 1) + cross-window DB mismatch (same
+  -- query_id in two different databases across windows with distinct SQL text).
+  truncate ash.sample;
+  insert into ash.sample (sample_ts, datid, active_count, data, slot) values
+    (ash.ts_from_timestamptz(v_from),     v_datid,       1, array[-v_wait, 1, v_map_ids[16]], v_slot),
+    (ash.ts_from_timestamptz(v_w2_from),  v_other_datid, 2, array[-v_wait, 2, v_map_ids[16], v_map_ids[16]], v_slot),
+    (ash.ts_from_timestamptz(v_w2_from) + 1, v_datid,    3, array[-v_wait, 3, v_map_ids[3], v_map_ids[3], v_map_ids[3]], v_slot);
+
+  select coalesce(sum(calls), 0) into v_before
+  from pg_stat_xact_user_functions where funcid = 'pg_temp.pgss_scan()'::regprocedure;
+  select count(*),
+         count(*) filter (where key = '3' and avg_aas_1 is null and avg_aas_2 > 0
+                            and query_text = left(format('select 3 as q /* %s */', repeat('x', 120)), 100)),
+         count(*) filter (where key = '16' and avg_aas_1 > 0 and avg_aas_2 > 0 and query_text is null)
+    into v_rows, v_matched, v_nulls
+  from ash.compare(v_from, v_from + interval '1 minute',
+                   v_w2_from, v_w2_from + interval '1 minute',
+                   dimension => 'query_id', n => 10);
+  select coalesce(sum(calls), 0) into v_after
+  from pg_stat_xact_user_functions where funcid = 'pg_temp.pgss_scan()'::regprocedure;
+  assert v_rows = 2 and v_matched = 1 and v_nulls = 1 and v_after - v_before = 1,
+    format('compare w2-only + cross-db mismatch: rows=%s matched=%s nulls=%s scans=%s',
+           v_rows, v_matched, v_nulls, v_after - v_before);
+
+  -- Large key set (500 distinct queries): both top(n=500) and compare(n=10)
+  -- must stay single-scan and resolve exact text for all returned rows.
   insert into pg_temp.pgss_mock (queryid, dbid, query)
   select i, v_datid, format('select %s as bulk_q', i)
   from generate_series(1001, 1500) as i;

@@ -4407,7 +4407,7 @@ jobs:
           alter extension pg_stat_statements set schema ash_spoof_s;
           select ash._apply_pgss_search_path();
 
-          create table public.pg_stat_statements (queryid bigint, query text);
+          create table public.pg_stat_statements (queryid bigint, dbid oid, query text);
           grant select on public.pg_stat_statements to public;
 
           drop role if exists ash_spoof_reader;
@@ -4433,7 +4433,7 @@ jobs:
             insert into ash.sample (sample_ts, datid, active_count, data, slot)
               values (v_sample_ts, v_datid, 1, array[-v_wait_id::int, 1, v_map_id]::int[], 0);
             insert into public.pg_stat_statements values
-              (115115115, 'SPOOFED-select pg_read_file(''secrets'')');
+              (115115115, v_datid, 'SPOOFED-select pg_read_file(''secrets'')');
           end $$;
 
           set role ash_spoof_reader;
@@ -4457,6 +4457,13 @@ jobs:
               where key = '115115115';
             assert n = 1, format('top must return the synthetic query row, got %s', n);
             assert v_spoofed = 0, 'SPOOF LEAKED through ash.top query_text';
+
+            select count(*), count(*) filter (where query_text like 'SPOOFED%')
+              into n, v_spoofed
+              from ash.compare(v_from, now(), v_from, now(), dimension => 'query_id', n => 10000)
+              where key = '115115115';
+            assert n = 1, format('compare must return the synthetic query row, got %s', n);
+            assert v_spoofed = 0, 'SPOOF LEAKED through ash.compare query_text';
 
             select count(*), count(*) filter (where query_text like 'SPOOFED%')
               into n, v_spoofed

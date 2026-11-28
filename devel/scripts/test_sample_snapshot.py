@@ -57,6 +57,7 @@ class Session:
 
 def wait_for_worker(observer, appname, expected_state, expected_event, timeout=5.0):
     deadline = time.monotonic() + timeout
+    row = None
     while time.monotonic() < deadline:
         observer.sql("select pg_stat_clear_snapshot()")
         row = observer.sql(
@@ -243,10 +244,17 @@ def main():
                 f"#317 aborted tx: expected idle in transaction (aborted)|Client:ClientRead, got {aborted_rows}"
             )
     finally:
-        aborted.stdin.write("rollback;\n\\q\n")
-        aborted.stdin.flush()
-        aborted.stdin.close()
-        aborted.wait(timeout=10)
+        try:
+            aborted.stdin.write("rollback;\n\\q\n")
+            aborted.stdin.flush()
+            aborted.stdin.close()
+        except BrokenPipeError:
+            pass
+        try:
+            aborted.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            aborted.kill()
+            aborted.wait(timeout=5)
         aborted.stdout.close()
         with Session() as cleanup:
             cleanup.sql(
