@@ -1498,8 +1498,9 @@ begin
   end if;
 
   -- Basic structure check: 1D 1-based array starting with a negative wait_id.
+  -- Keep data[1] is null for Pass 1 so NULL markers report position 1 (#143).
   if array_ndims(data) <> 1 or array_lower(data, 1) <> 1
-     or v_len < 3 or data[1] is null or data[1] >= 0 then
+     or v_len < 3 or data[1] >= 0 then
     raise warning 'ash.decode_sample: invalid data array';
     return;
   end if;

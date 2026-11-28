@@ -243,6 +243,8 @@ begin
     '2D array must be rejected';
   assert not ash._sample_data_is_valid('[0:2]={-1,1,0}'::integer[]),
     'non-1-based array must be rejected';
+  assert (select count(*) from ash.decode_sample(array[null, 1, 0]::int4[], null::smallint)) = 0,
+    'decode_sample must reject NULL wait_id marker at position 1 (#143)';
   assert (select count(*) from ash.decode_sample(array[-1, 2147483647, 0], 0::smallint)) = 0,
     'decode_sample must reject INT4_MAX count without overflow';
   assert (select count(*) from ash.decode_sample('{{-1,1,0},{-1,1,0}}'::integer[], 0::smallint)) = 0,

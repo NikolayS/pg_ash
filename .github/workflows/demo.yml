@@ -66,7 +66,9 @@ jobs:
         # fonttools + brotli are all `make check` needs. Deliberately NOT
         # installing Postgres, tmux, ffmpeg or a browser here: if this job ever
         # needs them, the "it only runs on my laptop" problem has come back.
-        run: python -m pip install --quiet fonttools brotli
+        # Pin fonttools + brotli because `make check` compares WOFF2-embedded
+        # SVGs byte-for-byte (fonttools 4.69+ changed subsetter WOFF2 output).
+        run: python -m pip install --quiet fonttools==4.68.0 brotli==1.2.1
 
       - name: Assert the vendored font is present and is JetBrains Mono
         run: |
@@ -194,7 +196,7 @@ jobs:
             -o Acquire::https::Timeout=30 update
           sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 \
             -o Acquire::https::Timeout=30 install -y tmux ffmpeg gifsicle postgresql-client
-          python -m pip install --timeout 30 --retries 2 asciinema pillow fonttools brotli
+          python -m pip install --timeout 30 --retries 2 asciinema pillow fonttools==4.68.0 brotli==1.2.1
           # agg ships a single release binary. No cargo build, no Docker Hub,
           # no registry auth. Pin its digest so a changed download fails loud.
           AGG_VER="1.7.0"
