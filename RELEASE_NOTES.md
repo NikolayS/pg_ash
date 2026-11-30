@@ -30,17 +30,16 @@ All SQL fixes below landed in [PR #319](https://github.com/NikolayS/pg_ash/pull/
 
 ### Sampler snapshot consistency and batched query-text lookups
 
-- **Single fresh `pg_stat_activity` snapshot in `ash.take_sample()`.** The
-  sampler now calls `pg_stat_clear_snapshot()` after acquiring the sampler
-  advisory lock and reads `pg_stat_activity` once per tick into a single
-  materialized CTE. Backends captured in the sample row, `wait_event_map`
-  registration, `query_map` registration, and optional debug logging all come
-  from the same snapshot, preventing cross-read mismatches and stale outer
-  transaction snapshots. (issue #317)
+- **Single fresh `pg_stat_activity` snapshot in `ash.take_sample()`.** After
+  acquiring the sampler advisory lock, the sampler calls
+  `pg_stat_clear_snapshot()` and reads `pg_stat_activity` once into PL/pgSQL
+  arrays. The sample row, `wait_event_map` registration, `query_map`
+  registration, and optional debug logging all read that same snapshot,
+  preventing cross-read mismatches and stale outer snapshots. (issue #317)
 - **Batched `pg_stat_statements` lookups in readers.** `ash.top()`,
-  `ash._samples()`, and `ash.compare()` now resolve query text through a
-  single batched `ash._pgss_query_text_sql()` call over all distinct
-  `(datid, query_id)` keys instead of executing a dynamic query per row.
+  `ash._samples()`, and `ash.compare()` use the template returned by
+  `ash._pgss_query_text_sql()` to run one batched `pg_stat_statements` query
+  over all distinct `(datid, query_id)` keys instead of querying per row.
   Database-scoped attribution, restricted-role visibility, and NULL fallback
   on cross-database ambiguity stay unchanged. (issue #318)
 
@@ -49,13 +48,15 @@ All SQL fixes below landed in [PR #319](https://github.com/NikolayS/pg_ash/pull/
 - **Removed redundant scans across readers, status, and decoder.**
   `ash._grain_counts()`, `ash._grain_by()`, `ash.report()`, `ash.chart()`,
   `ash.summary()`, `ash.aas()`, `ash.status()`, `ash.decode_sample()`,
-  `ash.top()`, and `ash.compare()` now avoid duplicate scans, repeated
-  `pg_stat_activity` or ring-slot lookups, and unnecessary standby work when
-  the raw ring is unlogged (`sample_unlogged = true`).
+  `ash.top()`, and `ash.compare()` eliminate duplicate scans and repeated
+  `pg_stat_statements`, ring-slot, or `ash._raw_ring_readable()` probes.
+  Standby readers also skip unnecessary raw-ring work when `sample_unlogged`
+  is enabled.
 - **UTC alignment in rollups and periods.** `ash.rollup_minute()`,
-  `ash.rollup_hour()`, and `ash.periods()` now truncate timestamps in UTC
-  (`date_trunc(..., timezone('UTC', ...))`) so non-UTC and fractional-hour
-  session time zones never shift rollup or horizon boundaries.
+  `ash.rollup_hour()`, and `ash.periods()` now use PostgreSQL's 3-argument UTC
+  truncation (`date_trunc('minute', ..., 'UTC')` and
+  `date_trunc('hour', ..., 'UTC')`). Non-UTC and fractional-hour session time
+  zones no longer shift rollup or horizon boundaries.
 - **Boundary and encoding hardening.** `ash._bar()` is now safe on `SQL_ASCII`
   databases, `ash.rollup_minute()` guards against `INT4_MIN` overflow, and
   `rollup_1h` minute-array indexing guards against `int4` horizon overflows.
@@ -89,7 +90,7 @@ All SQL fixes below landed in [PR #319](https://github.com/NikolayS/pg_ash/pull/
   `pg_attver=[0-9]+` column metadata (PostgreSQL 19 and patched 14–18). Custom
   column storage options such as `n_distinct` still fail atomically.
 
-## Changes since 2.0 rc 1
+## Changes since 2.0 rc 1 (included in 2.0 rc 2)
 
 ### Correctness, security, and lifecycle fixes
 
