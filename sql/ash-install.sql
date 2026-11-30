@@ -1,6 +1,6 @@
 /*
  * pg_ash: Active Session History for Postgres
- * Version: 2.0 rc 2
+ * Version: 2.0 rc 3
  * Fresh install: \i sql/ash-install.sql
  * Upgrade from 1.0: \i sql/migrations/ash-1.0-to-1.1.sql, then \i sql/migrations/ash-1.1-to-1.2.sql, then \i sql/migrations/ash-1.2-to-1.3.sql, then \i sql/migrations/ash-1.3-to-1.4.sql, then \i sql/migrations/ash-1.4-to-1.5.sql, then \i sql/migrations/ash-1.5-to-2.0.sql
  * Upgrade from 1.1: \i sql/migrations/ash-1.1-to-1.2.sql, then \i sql/migrations/ash-1.2-to-1.3.sql, then \i sql/migrations/ash-1.3-to-1.4.sql, then \i sql/migrations/ash-1.4-to-1.5.sql, then \i sql/migrations/ash-1.5-to-2.0.sql
@@ -308,7 +308,7 @@ create table if not exists ash.config (
   include_bg_workers         bool not null default false,
   debug_logging              bool not null default false,
   encoding_version           smallint not null default 1,
-  version                    text not null default '2.0-rc2',
+  version                    text not null default '2.0-rc3',
   rotated_at                 timestamptz not null default clock_timestamp(),
   installed_at               timestamptz not null default clock_timestamp(),
   rollup_1m_retention_days   smallint not null default 30
@@ -532,8 +532,8 @@ $$Internal trigger enforcing rotation and retention geometry whenever its ash.co
  * fresh 2.0 install and an upgrade chain landing on 2.0 (the CI
  * schema-equivalence check).
  */
-update ash.config set version = '2.0-rc2' where singleton;
-alter table ash.config alter column version set default '2.0-rc2';
+update ash.config set version = '2.0-rc3' where singleton;
+alter table ash.config alter column version set default '2.0-rc3';
 
 /*
  * Wait event dictionary.
@@ -689,7 +689,8 @@ declare
   v_qid_idx int;
 begin
   v_len := array_length(data, 1);
-  if v_len is null or v_len < 3 or v_len > 100000 then
+  if v_len is null or array_ndims(data) <> 1 or array_lower(data, 1) <> 1
+     or v_len < 3 or v_len > 100000 then
     return false;
   end if;
 
@@ -708,7 +709,7 @@ begin
     end if;
     v_idx := v_idx + 1;
 
-    if v_idx + v_count - 1 > v_len then
+    if v_count > v_len - v_idx + 1 then
       return false;
     end if;
 
@@ -1150,11 +1151,19 @@ declare
   v_debug_logging bool;
   v_sampling_enabled bool;
   v_sample_seconds numeric;
-  v_rec record;
+  v_pids integer[];
+  v_datids oid[];
+  v_states text[];
+  v_wait_types text[];
+  v_wait_events text[];
+  v_backend_types text[];
+  v_query_ids bigint[];
+  v_nonnull_qids bigint[];
+  v_idx integer;
+  v_wait_key text;
   v_datid_rec record;
   v_data integer[];
   v_active_count smallint;
-  v_current_wait_id smallint;
   v_current_slot smallint;
   v_rows_inserted int := 0;
   v_missed_count bigint;
@@ -1215,92 +1224,104 @@ begin
   v_current_slot := ash.current_slot();
 
   /*
-   * Sampler: 4 pg_stat_activity reads (single-database setup).
-   *   1. Wait event registration loop
-   *   2. Query_map registration INSERT
-   *   3. Distinct datids loop
-   *   4. Per-datid encoding CTE (+ active_count)
-   * Reads 1-2 are non-atomic (separate queries) — a backend may appear in
-   * one but not the other. This is harmless: query_map gets an extra entry,
-   * or a wait event registers one tick early.
-   * No temp tables — avoids pg_class/pg_attribute catalog churn per tick.
-   */
-
-  -- Read 1: register new wait events; optionally log each sampled session.
-  /*
+   * Sampler: single pg_stat_activity read per tick (#317).
+   *   Postgres caches PgBackendStatus (state, query_id, datid) on the first
+   *   pg_stat_activity scan in a transaction, while wait_event_type and
+   *   wait_event are read live from PGPROC on every scan. Multiple scans in
+   *   one transaction therefore pair stale state from the first read with
+   *   newer live wait events from later reads (e.g. active + Client:ClientRead
+   *   after a short query finishes, or idle in transaction + Lock/WAL waits).
+   *
+   *   Clearing the transaction-local stats snapshot and capturing all sampled
+   *   columns in one bare scan eliminates cross-read skew, guarantees every
+   *   captured wait event and query_id is registered before encoding, and
+   *   avoids temp-table catalog churn.
+   *
    * CPU* means the backend is active with no wait event reported. This is
    * either genuine CPU work or an uninstrumented code path in Postgres.
    * The asterisk signals this ambiguity. See https://gaps.wait.events
+   */
+  perform pg_stat_clear_snapshot();
+
+  select
+    array_agg(activity.pid),
+    array_agg(coalesce(activity.datid, 0::oid)),
+    array_agg(activity.state),
+    array_agg(coalesce(activity.wait_event_type,
+      case
+        when activity.state = 'active'                   then 'CPU*'
+        when activity.state like 'idle in transaction%'  then 'IdleTx'
+      end
+    )),
+    array_agg(coalesce(activity.wait_event,
+      case
+        when activity.state = 'active'                   then 'CPU*'
+        when activity.state like 'idle in transaction%'  then 'IdleTx'
+      end
+    )),
+    array_agg(activity.backend_type),
+    array_agg(activity.query_id)
+  into
+    v_pids,
+    v_datids,
+    v_states,
+    v_wait_types,
+    v_wait_events,
+    v_backend_types,
+    v_query_ids
+  from pg_stat_activity as activity
+  where activity.state in (
+      'active', 'idle in transaction', 'idle in transaction (aborted)'
+    )
+    and (activity.backend_type = 'client backend'
+     or (v_include_bg and activity.backend_type in (
+       'autovacuum worker', 'logical replication worker',
+       'parallel worker', 'background worker'
+     )))
+    and activity.pid <> pg_backend_pid();
+
+  if v_pids is null then
+    return 0;
+  end if;
+
+  /*
+   * Register new wait events and optionally log each sampled session from the
+   * single captured snapshot. Wait event registration skips duplicates via a
+   * seen-set (text[] + ANY check) to avoid repeated lookups.
    *
    * Debug logging (when v_debug_logging = true):
    *   Uses RAISE LOG — goes to server log only, never to the client.
    *   Independent of log_min_messages and client_min_messages.
    *   Enable:  select ash.set_debug_logging(true);
    *   Disable: select ash.set_debug_logging(false);
-   *
-   * Both tasks share one pg_stat_activity scan. Wait event registration skips
-   * duplicates via a seen-set (text[] + ANY check) to avoid repeated lookups.
    */
-  for v_rec in
-    select
-      activity.pid,
-      activity.state,
-      coalesce(activity.wait_event_type,
-        case
-          when activity.state = 'active'                   then 'CPU*'
-          when activity.state like 'idle in transaction%'  then 'IdleTx'
-        end
-      ) as wait_type,
-      coalesce(activity.wait_event,
-        case
-          when activity.state = 'active'                   then 'CPU*'
-          when activity.state like 'idle in transaction%'  then 'IdleTx'
-        end
-      ) as wait_event,
-      activity.backend_type,
-      activity.query_id
-    from pg_stat_activity as activity
-    where activity.state in (
-        'active', 'idle in transaction', 'idle in transaction (aborted)'
-      )
-      and (activity.backend_type = 'client backend'
-       or (v_include_bg and activity.backend_type in (
-         'autovacuum worker', 'logical replication worker',
-         'parallel worker', 'background worker'
-       )))
-      and activity.pid <> pg_backend_pid()
-  loop
-    -- Register wait event if not yet seen this tick (in-memory dedup).
-    if not (v_rec.state || '|' || v_rec.wait_type || '|' || v_rec.wait_event
-            = any(v_seen_waits)) then
-      v_seen_waits := v_seen_waits
-        || (v_rec.state || '|' || v_rec.wait_type || '|' || v_rec.wait_event);
+  for v_idx in 1..array_length(v_pids, 1) loop
+    v_wait_key :=
+      v_states[v_idx] || '|' || v_wait_types[v_idx] || '|' || v_wait_events[v_idx];
+    if not (v_wait_key = any(v_seen_waits)) then
+      v_seen_waits := v_seen_waits || v_wait_key;
       if not exists (
         select from ash.wait_event_map
-        where state = v_rec.state
-          and type = v_rec.wait_type
-          and event = v_rec.wait_event
+        where state = v_states[v_idx]
+          and type = v_wait_types[v_idx]
+          and event = v_wait_events[v_idx]
       ) then
         perform ash._register_wait(
-          v_rec.state, v_rec.wait_type, v_rec.wait_event
+          v_states[v_idx], v_wait_types[v_idx], v_wait_events[v_idx]
         );
       end if;
     end if;
 
-    /*
-     * Debug logging: RAISE LOG goes to server log only, never to the client.
-     * Independent of log_min_messages and client_min_messages.
-     */
     if v_debug_logging then
       raise log
         'ash.take_sample: pid=% state=% wait_type=% wait_event=% '
         'backend_type=% query_id=%',
-        v_rec.pid, v_rec.state, v_rec.wait_type, v_rec.wait_event,
-        v_rec.backend_type, coalesce(v_rec.query_id::text, '(null)');
+        v_pids[v_idx], v_states[v_idx], v_wait_types[v_idx], v_wait_events[v_idx],
+        v_backend_types[v_idx], coalesce(v_query_ids[v_idx]::text, '(null)');
     end if;
   end loop;
 
-  -- Read 2: register query_ids into current slot's query_map.
+  -- Register query_ids from the captured snapshot into current slot's query_map.
   /*
    * Partitioned query_map: TRUNCATE resets on rotation, but between rotations
    * PG14-15 volatile SQL comments can flood query_map. 50k hard cap per
@@ -1310,37 +1331,24 @@ begin
    * pg_class.reltuples — immediately accurate after TRUNCATE (reltuples
    * can remain stale or be -1 until autovacuum/ANALYZE catches up).
    */
-  execute format(
-    'insert into ash.query_map_%1$s (query_id) '
-    'select distinct activity.query_id '
-    'from pg_stat_activity as activity '
-    'where activity.query_id is not null '
-    '  and activity.state in (''active'', ''idle in transaction'', '
-    '    ''idle in transaction (aborted)'') '
-    '  and (activity.backend_type = ''client backend'' '
-    '   or ($1 and activity.backend_type in (''autovacuum worker'', '
-    '     ''logical replication worker'', ''parallel worker'', '
-    '     ''background worker''))) '
-    '  and activity.pid <> pg_backend_pid() '
-    '  and not exists (select 1 from ash.query_map_%1$s offset 49999 limit 1) '
-    'on conflict (query_id) do nothing',
-    v_current_slot
-  ) using v_include_bg;
+  v_nonnull_qids := array_remove(v_query_ids, null);
+  if v_nonnull_qids <> '{}' then
+    execute format(
+      'insert into ash.query_map_%1$s (query_id) '
+      'select distinct q.query_id '
+      'from unnest($1::bigint[]) as q(query_id) '
+      'where not exists (select 1 from ash.query_map_%1$s offset 49999 limit 1) '
+      'on conflict (query_id) do nothing',
+      v_current_slot
+    ) using v_nonnull_qids;
+  end if;
 
-  -- Read 2+3: per-database encoding. Build and insert encoded arrays — one
-  -- per database. Uses CTEs instead of temp tables to avoid catalog churn.
+  -- Per-database encoding from the captured snapshot. Build and insert encoded
+  -- arrays — one per database. Uses CTEs instead of temp tables to avoid
+  -- catalog churn.
   for v_datid_rec in
-    select distinct coalesce(activity.datid, 0::oid) as datid
-    from pg_stat_activity as activity
-    where activity.state in (
-        'active', 'idle in transaction', 'idle in transaction (aborted)'
-      )
-      and (activity.backend_type = 'client backend'
-       or (v_include_bg and activity.backend_type in (
-         'autovacuum worker', 'logical replication worker',
-         'parallel worker', 'background worker'
-       )))
-      and activity.pid <> pg_backend_pid()
+    select distinct d.datid
+    from unnest(v_datids) as d(datid)
   loop
     begin
       -- Single query: snapshot → group by wait → encode → flatten.
@@ -1348,28 +1356,17 @@ begin
         select
           event_map.id as wait_id,
           coalesce(query_map.id, 0) as map_id
-        from pg_stat_activity as activity
+        from unnest(
+          v_datids, v_states, v_wait_types, v_wait_events, v_query_ids
+        ) as activity(datid, state, wait_type, wait_event, query_id)
         join ash.wait_event_map as event_map
-         on event_map.state = activity.state
-        and event_map.type = coalesce(activity.wait_event_type,
-            case when activity.state = 'active' then 'CPU*'
-              when activity.state like 'idle in transaction%' then 'IdleTx' end)
-        and event_map.event = coalesce(activity.wait_event,
-            case when activity.state = 'active' then 'CPU*'
-              when activity.state like 'idle in transaction%' then 'IdleTx' end)
+          on event_map.state = activity.state
+         and event_map.type = activity.wait_type
+         and event_map.event = activity.wait_event
         left join ash.query_map_all as query_map
           on query_map.slot = v_current_slot
-          and query_map.query_id = activity.query_id
-        where activity.state in (
-            'active', 'idle in transaction', 'idle in transaction (aborted)'
-          )
-          and (activity.backend_type = 'client backend'
-           or (v_include_bg and activity.backend_type in (
-             'autovacuum worker', 'logical replication worker',
-             'parallel worker', 'background worker'
-           )))
-          and activity.pid <> pg_backend_pid()
-          and coalesce(activity.datid, 0::oid) = v_datid_rec.datid
+         and query_map.query_id = activity.query_id
+        where activity.datid = v_datid_rec.datid
       ),
       groups as (
         select
@@ -1477,13 +1474,8 @@ as $$
 declare
   v_len int;
   v_idx int;
-  v_wait_id int;
   v_count int;
   v_qid_idx int;
-  v_map_id int4;
-  v_type text;
-  v_event text;
-  v_query_id int8;
 begin
   -- Basic validation.
   if data is null or array_length(data, 1) is null then
@@ -1505,8 +1497,10 @@ begin
     return;
   end if;
 
-  -- Basic structure check: first element must be negative (wait_id marker).
-  if v_len < 3 or data[1] >= 0 then
+  -- Basic structure check: 1D 1-based array starting with a negative wait_id.
+  -- Keep data[1] is null for Pass 1 so NULL markers report position 1 (#143).
+  if array_ndims(data) <> 1 or array_lower(data, 1) <> 1
+     or v_len < 3 or data[1] >= 0 then
     raise warning 'ash.decode_sample: invalid data array';
     return;
   end if;
@@ -1540,7 +1534,7 @@ begin
     end if;
     v_idx := v_idx + 1;
 
-    if v_idx + v_count - 1 > v_len then
+    if v_count > v_len - v_idx + 1 then
       raise warning
         'ash.decode_sample: not enough query_ids for count % at position %',
         v_count, v_idx;
@@ -1557,56 +1551,70 @@ begin
     end loop;
   end loop;
 
-  -- Pass 2: emit rows (shape is known good).
-  v_idx := 1;
-  while v_idx <= v_len loop
-    v_wait_id := -data[v_idx];
-    v_idx := v_idx + 1;
-
-    v_count := data[v_idx];
-    v_idx := v_idx + 1;
-
-    -- Look up wait event info.
-    select event_map.type, event_map.event
-    into v_type, v_event
-    from ash.wait_event_map as event_map
-    where event_map.id = v_wait_id;
-
-    -- Process each query_id.
-    for v_qid_idx in 1..v_count loop
-      v_map_id := data[v_idx];
-      v_idx := v_idx + 1;
-
-      -- Handle sentinel (0 = NULL query_id).
-      if v_map_id = 0 then
-        v_query_id := null;
-      elsif slot is not null then
-        select query_map.query_id into v_query_id
-        from ash.query_map_all as query_map
-        where query_map.slot = decode_sample.slot
-          and query_map.id = v_map_id;
-      else
-        /*
-         * No slot context — search all partitions (less efficient).
-         * WARNING: after rotation, the same id may exist in multiple
-         * partitions with different query_ids (independent sequences).
-         * Result is nondeterministic. Always pass slot when available.
-         */
-        select query_map.query_id into v_query_id
-        from ash.query_map_all as query_map
-        where query_map.id = v_map_id
-        limit 1;
-      end if;
-
-      wait_event := case
-        when v_event = v_type then v_event
-        else v_type || ':' || v_event
-      end;
-      query_id := v_query_id;
-      count := 1;
-      return next;
-    end loop;
-  end loop;
+  -- Pass 2: emit rows in one set-based query (shape is known good).
+  if slot is not null then
+    return query
+    with elems as (
+      select
+        data_idx,
+        backend.n as backend_n,
+        -(data[data_idx]::bigint) as wait_id,
+        data[data_idx + 2 + backend.n] as map_id
+      from generate_subscripts(data, 1) as data_idx
+      cross join lateral generate_series(0, data[data_idx + 1] - 1) as backend(n)
+      where data[data_idx] < 0
+    )
+    select
+      case
+        when event_map.event = event_map.type then event_map.event
+        else event_map.type || ':' || event_map.event
+      end as wait_event,
+      query_map.query_id,
+      1 as count
+    from elems
+    left join ash.wait_event_map as event_map
+      on event_map.id = elems.wait_id
+    left join ash.query_map_all as query_map
+      on query_map.slot = decode_sample.slot
+     and query_map.id = elems.map_id
+     and elems.map_id <> 0
+    order by elems.data_idx, elems.backend_n;
+  else
+    /*
+     * No slot context — search all partitions (less efficient).
+     * WARNING: after rotation, the same id may exist in multiple
+     * partitions with different query_ids (independent sequences).
+     * Result is nondeterministic. Always pass slot when available.
+     */
+    return query
+    with elems as (
+      select
+        data_idx,
+        backend.n as backend_n,
+        -(data[data_idx]::bigint) as wait_id,
+        data[data_idx + 2 + backend.n] as map_id
+      from generate_subscripts(data, 1) as data_idx
+      cross join lateral generate_series(0, data[data_idx + 1] - 1) as backend(n)
+      where data[data_idx] < 0
+    )
+    select
+      case
+        when event_map.event = event_map.type then event_map.event
+        else event_map.type || ':' || event_map.event
+      end as wait_event,
+      query_map.query_id,
+      1 as count
+    from elems
+    left join ash.wait_event_map as event_map
+      on event_map.id = elems.wait_id
+    left join lateral (
+      select qm.query_id
+      from ash.query_map_all as qm
+      where qm.id = elems.map_id
+      limit 1
+    ) as query_map on elems.map_id <> 0
+    order by elems.data_idx, elems.backend_n;
+  end if;
 
   return;
 end;
@@ -3880,6 +3888,7 @@ declare
   v_rollup_1h_oldest int4;
   v_rollup_1h_newest int4;
   v_in_recovery bool := ash._in_recovery();
+  v_raw_readable bool := ash._raw_ring_readable();
 begin
   if v_in_recovery then
     raise notice
@@ -3891,27 +3900,18 @@ begin
   -- Get config
   select * into v_config from ash.config where singleton;
 
-  -- Last sample timestamp
-  /*
-   * status() must keep working on a standby with an unlogged ring — it is
-   * the documented place to look when pg_ash misbehaves, and node role is
-   * one of the rows it reports.
-   */
-  if ash._raw_ring_readable() then
-    select max(sample_ts) into v_last_sample_ts from ash.sample;
+  -- Last sample timestamp and partition counts (single scan; all unreadable on
+  -- an unlogged ring during recovery — report them as unknown, not as zero, so
+  -- nobody mistakes "cannot read" for "no samples").
+  if v_raw_readable then
+    select
+      max(sample_ts),
+      count(*) filter (where slot = v_config.current_slot),
+      count(*)
+    into v_last_sample_ts, v_samples_current, v_samples_total
+    from ash.sample;
   else
     v_last_sample_ts := null;
-  end if;
-
-  -- Samples in current partition / total (both unreadable on an
-  -- unlogged ring during recovery; report them as unknown, not as zero,
-  -- so nobody mistakes "cannot read" for "no samples").
-  if ash._raw_ring_readable() then
-    select count(*) into v_samples_current
-    from ash.sample where slot = v_config.current_slot;
-
-    select count(*) into v_samples_total from ash.sample;
-  else
     v_samples_current := null;
     v_samples_total := null;
   end if;
@@ -3986,7 +3986,7 @@ begin
    * stable too — time_since_last_sample must not silently disappear — so
    * scrapers see a changed value rather than a missing metric.
    */
-  if not ash._raw_ring_readable() then
+  if not v_raw_readable then
     metric := 'last_sample_ts';
     value := 'unknown (unlogged ring, in recovery)';
     return next;
@@ -4075,14 +4075,24 @@ begin
    */
   metric := 'raw_retention_start';
   value := case
-    when not ash._raw_ring_readable() then 'unknown (unlogged ring, in recovery)'
+    when not v_raw_readable then 'unknown (unlogged ring, in recovery)'
     else coalesce(ash._raw_retention_start()::text, 'no samples')
   end;
   return next;
   metric := 'rollup_1m_retention_start';
-  value := coalesce(ash._rollup_1m_retention_start()::text, 'no rollups'); return next;
+  value := coalesce(
+    case when v_rollup_1m_oldest is not null
+         then ash.ts_to_timestamptz(v_rollup_1m_oldest)::text end,
+    'no rollups'
+  );
+  return next;
   metric := 'rollup_1h_retention_start';
-  value := coalesce(ash._rollup_1h_retention_start()::text, 'no rollups'); return next;
+  value := coalesce(
+    case when v_rollup_1h_oldest is not null
+         then ash.ts_to_timestamptz(v_rollup_1h_oldest)::text end,
+    'no rollups'
+  );
+  return next;
 
   /*
    * Epoch overflow horizon (issue #37): sample_ts is int4 seconds since
@@ -4504,7 +4514,7 @@ begin
      * computed after the sampler drain, so future samplers cannot commit rows
      * with sample_ts older than this boundary.
      */
-    v_now_minute_ts := ash.ts_from_timestamptz(date_trunc('minute', now()));
+    v_now_minute_ts := ash.ts_from_timestamptz(date_trunc('minute', now(), 'UTC'));
 
     perform pg_advisory_unlock(
       hashtext('pg_ash')::int4,
@@ -4558,7 +4568,7 @@ begin
         sample_row.sample_ts,
         sample_row.active_count,
         sample_row.slot,
-        (-sample_row.data[data_idx])::smallint as wait_id,
+        -(sample_row.data[data_idx]::bigint) as wait_id,
         sample_row.data[data_idx + 2 + backend.n] as map_id
       from ash.sample as sample_row
       cross join generate_subscripts(sample_row.data, 1) as data_idx
@@ -4595,6 +4605,8 @@ begin
           order by count(*) desc, decoded.wait_id asc
         ) as rn
       from decoded
+      -- int4[] wait_counts cannot store +2147483648 from an unmapped INT4_MIN marker.
+      where decoded.wait_id <= 2147483647
       group by decoded.datid, decoded.wait_id
     ),
     wait_interleaved as (
@@ -4734,7 +4746,7 @@ begin
   into v_last_ts, v_last_1m_ts
   from ash.config where singleton;
 
-  v_now_hour_ts := ash.ts_from_timestamptz(date_trunc('hour', now()));
+  v_now_hour_ts := ash.ts_from_timestamptz(date_trunc('hour', now(), 'UTC'));
 
   if v_last_ts is null then
     select (min(ts) / 3600) * 3600 into v_last_ts from ash.rollup_1m;
@@ -5199,20 +5211,30 @@ as $$
   /*
    * All color escapes are now exactly 19 chars (zero-padded RGB).
    * reset is always 4 chars. Total invisible = 23 when color on, 0 when off.
+   * Pad with explicit spaces instead of rpad() so SQL_ASCII databases never
+   * truncate a 3-byte UTF-8 block character mid-sequence.
    */
   with settings as materialized (
-    select ash._color_on(color) as enabled
+    select
+      ash._color_on(color) as enabled,
+      least(greatest(width, 1), 500) as bar_width
+  ),
+  sized as (
+    select
+      settings.enabled,
+      settings.bar_width,
+      least(
+        settings.bar_width,
+        greatest(1, (pct / nullif(max_pct, 0) * settings.bar_width)::int)
+      ) as filled
+    from settings
   )
-  select case when not settings.enabled then '' else ash._wait_color(event, true) end
-    || rpad(
-         repeat('█', greatest(1, (
-           pct / nullif(max_pct, 0) * least(greatest(width, 1), 500)
-         )::int)),
-         least(greatest(width, 1), 500)
-       )
-    || case when settings.enabled then E'\033[0m' else '' end
+  select case when not sized.enabled then '' else ash._wait_color(event, true) end
+    || repeat('█', sized.filled)
+    || repeat(' ', sized.bar_width - sized.filled)
+    || case when sized.enabled then E'\033[0m' else '' end
     || lpad(pct || '%', 8)
-  from settings;
+  from sized;
 $$;
 
 --------------------------------------------------------------------------------
@@ -5691,57 +5713,104 @@ begin
   if source = 'raw' then
     v_slots := ash._active_slots_for_at(
       ash.ts_to_timestamptz(start_ts), ash.ts_to_timestamptz(end_ts));
-    return query
-    with mins as (
-      select distinct (sample_row.sample_ts / 60) * 60 as mts
-      from ash.sample as sample_row
-      where sample_row.slot = any(v_slots)
-        and sample_row.sample_ts >= start_ts
-        and sample_row.sample_ts < end_ts
-        and (v_datid is null or sample_row.datid = v_datid)
-    ),
-    expanded as (
-      select (sample_row.sample_ts / 60) * 60 as mts,
-             sample_row.slot,
-             sample_row.datid,
-             (-sample_row.data[data_idx])::int as wait_id,
-             sample_row.data[data_idx + 2 + backend.n] as map_id
-      from ash.sample as sample_row
-      cross join generate_subscripts(sample_row.data, 1) as data_idx
-      cross join lateral generate_series(
-        0, greatest(sample_row.data[data_idx + 1] - 1, -1)
-      ) as backend(n)
-      where sample_row.slot = any(v_slots)
-        and sample_row.sample_ts >= start_ts
-        and sample_row.sample_ts < end_ts
-        and sample_row.data[data_idx] < 0
-        and data_idx + 1 <= array_length(sample_row.data, 1)
-        and data_idx + 2 + backend.n <= array_length(sample_row.data, 1)
-        and (v_datid is null or sample_row.datid = v_datid)
-    ),
-    matched as (
-      select expanded.mts, count(*)::numeric as cnt
-      from expanded
-      join ash.wait_event_map as event_map on event_map.id = expanded.wait_id
-      left join ash.query_map_all as query_map
-        on query_map.slot = expanded.slot
-        and query_map.id = expanded.map_id
-        and expanded.map_id <> 0
-      where (wait_event_type is null or event_map.type = wait_event_type)
-        and (wait_event is null
-             or (case when event_map.event = event_map.type
-                      then event_map.event
-                      else event_map.type || ':' || event_map.event
-                 end) = wait_event
-             or event_map.event = wait_event)
-        -- function-qualified: bare query_id is ambiguous against query_id col
-        and (_grain_counts.query_id is null
-             or query_map.query_id = _grain_counts.query_id)
-      group by expanded.mts
-    )
-    select mins.mts, coalesce(matched.cnt, 0)::numeric, 60
-    from mins
-    left join matched on matched.mts = mins.mts;
+    if _grain_counts.query_id is null then
+      -- No query_id filter: read ash.sample once and sum per-wait-group counts
+      -- directly without expanding individual backends or joining query_map_all.
+      return query
+      with raw_rows as materialized (
+        select (sample_row.sample_ts / 60) * 60 as mts,
+               sample_row.data
+        from ash.sample as sample_row
+        where sample_row.slot = any(v_slots)
+          and sample_row.sample_ts >= start_ts
+          and sample_row.sample_ts < end_ts
+          and (v_datid is null or sample_row.datid = v_datid)
+      ),
+      mins as (
+        select distinct raw_rows.mts from raw_rows
+      ),
+      groups as (
+        select raw_rows.mts,
+               -(raw_rows.data[data_idx]::bigint) as wait_id,
+               least(
+                 raw_rows.data[data_idx + 1],
+                 array_length(raw_rows.data, 1) - data_idx - 1
+               )::numeric as grp_cnt
+        from raw_rows
+        cross join generate_subscripts(raw_rows.data, 1) as data_idx
+        where raw_rows.data[data_idx] < 0
+          and data_idx + 1 <= array_length(raw_rows.data, 1)
+          and raw_rows.data[data_idx + 1] > 0
+          and data_idx + 2 <= array_length(raw_rows.data, 1)
+      ),
+      matched as (
+        select groups.mts, sum(groups.grp_cnt)::numeric as cnt
+        from groups
+        join ash.wait_event_map as event_map on event_map.id = groups.wait_id
+        where (wait_event_type is null or event_map.type = wait_event_type)
+          and (wait_event is null
+               or (case when event_map.event = event_map.type
+                        then event_map.event
+                        else event_map.type || ':' || event_map.event
+                   end) = wait_event
+               or event_map.event = wait_event)
+        group by groups.mts
+      )
+      select mins.mts, coalesce(matched.cnt, 0)::numeric, 60
+      from mins
+      left join matched on matched.mts = mins.mts;
+    else
+      return query
+      with raw_rows as materialized (
+        select (sample_row.sample_ts / 60) * 60 as mts,
+               sample_row.slot,
+               sample_row.data
+        from ash.sample as sample_row
+        where sample_row.slot = any(v_slots)
+          and sample_row.sample_ts >= start_ts
+          and sample_row.sample_ts < end_ts
+          and (v_datid is null or sample_row.datid = v_datid)
+      ),
+      mins as (
+        select distinct raw_rows.mts from raw_rows
+      ),
+      expanded as (
+        select raw_rows.mts,
+               raw_rows.slot,
+               -(raw_rows.data[data_idx]::bigint) as wait_id,
+               raw_rows.data[data_idx + 2 + backend.n] as map_id
+        from raw_rows
+        cross join generate_subscripts(raw_rows.data, 1) as data_idx
+        cross join lateral generate_series(
+          0, greatest(raw_rows.data[data_idx + 1] - 1, -1)
+        ) as backend(n)
+        where raw_rows.data[data_idx] < 0
+          and data_idx + 1 <= array_length(raw_rows.data, 1)
+          and data_idx + 2 + backend.n <= array_length(raw_rows.data, 1)
+      ),
+      matched as (
+        select expanded.mts, count(*)::numeric as cnt
+        from expanded
+        join ash.wait_event_map as event_map on event_map.id = expanded.wait_id
+        join ash.query_map_all as query_map
+          on query_map.slot = expanded.slot
+          and query_map.id = expanded.map_id
+          and expanded.map_id <> 0
+        where (wait_event_type is null or event_map.type = wait_event_type)
+          and (wait_event is null
+               or (case when event_map.event = event_map.type
+                        then event_map.event
+                        else event_map.type || ':' || event_map.event
+                   end) = wait_event
+               or event_map.event = wait_event)
+          -- function-qualified: bare query_id is ambiguous against query_id col
+          and query_map.query_id = _grain_counts.query_id
+        group by expanded.mts
+      )
+      select mins.mts, coalesce(matched.cnt, 0)::numeric, 60
+      from mins
+      left join matched on matched.mts = mins.mts;
+    end if;
 
   elsif source = 'rollup_1h_minutes' then
     /*
@@ -5767,17 +5836,20 @@ begin
                rollup_hour.wait_counts
              ) as has_minutes
       from ash.rollup_1h as rollup_hour
-      where rollup_hour.ts >= start_ts - 3540 and rollup_hour.ts < end_ts
+      where rollup_hour.ts >= start_ts::bigint - 3540
+        and rollup_hour.ts < end_ts::bigint
         and (v_datid is null or rollup_hour.datid = v_datid)
     ),
     mins as (
-      select (hours.ts + (minute_elem.idx - 1) * 60)::int4 as mts,
+      select (hours.ts::bigint + (minute_elem.idx - 1) * 60)::int4 as mts,
              minute_elem.mc::numeric as cnt,
              60::int4 as grain_secs
       from hours
       cross join lateral unnest(hours.minute_counts)
         with ordinality as minute_elem(mc, idx)
       where hours.has_minutes and minute_elem.mc is not null
+        and hours.ts::bigint + (minute_elem.idx - 1) * 60 >= start_ts::bigint
+        and hours.ts::bigint + (minute_elem.idx - 1) * 60 < end_ts::bigint
       union all
       select hours.ts,
              (select coalesce(sum(hours.wait_counts[pos + 1]), 0)
@@ -5786,10 +5858,10 @@ begin
              3600::int4
       from hours
       where not hours.has_minutes
+        and hours.ts >= start_ts and hours.ts < end_ts
     )
     select mins.mts, sum(mins.cnt)::numeric, mins.grain_secs
     from mins
-    where mins.mts >= start_ts and mins.mts < end_ts
     group by mins.mts, mins.grain_secs;
 
   elsif source = 'rollup_1h' then
@@ -6080,6 +6152,7 @@ begin
   ),
   bucket_aas as (
     select bstart,
+           cnt,
            (cnt * v_si / (least(bstart::bigint + v_bucket_secs, v_end_ts)
                           - greatest(bstart, v_start_ts))) as aas
     from per_bucket
@@ -6091,19 +6164,19 @@ begin
     v_bucket_secs * interval '1 second',
     (((v_end_ts - 1) / v_bucket_secs)
       - (v_start_ts / v_bucket_secs) + 1)::bigint,
-    (select count(*) from per_bucket)::bigint,
-    round((select coalesce(sum(cnt), 0) from per_bucket) * v_si
+    count(*)::bigint,
+    round(coalesce(sum(cnt), 0) * v_si
           / (v_end_ts - v_start_ts)::numeric, 2),
     case when v_extrema_supported then
-      coalesce(round((select max(aas) from bucket_aas), 2), 0)
+      coalesce(round(max(aas), 2), 0)
     end,
     case when v_extrema_supported then
-      coalesce(round((
-        select percentile_cont(0.99) within group (order by aas)
-        from bucket_aas
-      )::numeric, 2), 0)
+      coalesce(round(
+        (percentile_cont(0.99) within group (order by aas))::numeric, 2
+      ), 0)
     end,
-    round((select coalesce(sum(cnt), 0) from per_bucket) * v_si, 2);
+    round(coalesce(sum(cnt), 0) * v_si, 2)
+  from bucket_aas;
 end;
 $$;
 
@@ -6372,7 +6445,7 @@ set jit = off
 set search_path = pg_catalog, ash
 as $$
   with window_end(end_ts) as (
-    select date_trunc('minute', coalesce(until, now()))
+    select date_trunc('minute', coalesce(until, now()), 'UTC')
   ),
   periods(label, span) as (
     values
@@ -6455,12 +6528,68 @@ begin
   if source = 'raw' then
     v_slots := ash._active_slots_for_at(
       ash.ts_to_timestamptz(start_ts), ash.ts_to_timestamptz(end_ts));
+    if dimension <> 'query_id' and _grain_by.query_id is null then
+      -- No query_id dimension or filter: sum per-wait-group counts directly
+      -- without expanding individual backends or joining query_map_all.
+      return query
+      with groups as (
+        select (sample_row.sample_ts / 60) * 60 as mts,
+               sample_row.datid,
+               -(sample_row.data[data_idx]::bigint) as wait_id,
+               least(
+                 sample_row.data[data_idx + 1],
+                 array_length(sample_row.data, 1) - data_idx - 1
+               )::numeric as grp_cnt
+        from ash.sample as sample_row
+        cross join generate_subscripts(sample_row.data, 1) as data_idx
+        where sample_row.slot = any(v_slots)
+          and sample_row.sample_ts >= start_ts
+          and sample_row.sample_ts < end_ts
+          and sample_row.data[data_idx] < 0
+          and data_idx + 1 <= array_length(sample_row.data, 1)
+          and sample_row.data[data_idx + 1] > 0
+          and data_idx + 2 <= array_length(sample_row.data, 1)
+          and (v_datid is null or sample_row.datid = v_datid)
+      ),
+      decoded as (
+        select groups.mts,
+               event_map.type as wet,
+               (case when event_map.event = event_map.type then event_map.event
+                     else event_map.type || ':' || event_map.event end) as evt,
+               groups.datid,
+               groups.grp_cnt
+        from groups
+        join ash.wait_event_map as event_map on event_map.id = groups.wait_id
+        where (wait_event_type is null or event_map.type = wait_event_type)
+          and (wait_event is null
+               or (case when event_map.event = event_map.type
+                        then event_map.event
+                        else event_map.type || ':' || event_map.event
+                   end) = wait_event
+               or event_map.event = wait_event)
+      )
+      select decoded.mts,
+             case dimension
+               when 'wait_event_type' then decoded.wet
+               when 'wait_event' then decoded.evt
+               else coalesce(db.datname::text, '<oid:' || decoded.datid || '>')
+             end,
+             null::bigint,
+             sum(decoded.grp_cnt)::numeric,
+             null::oid
+      from decoded
+      left join pg_database as db
+        on dimension = 'database' and db.oid = decoded.datid
+      group by 1, 2;
+      return;
+    end if;
+
     return query
     with expanded as (
       select (sample_row.sample_ts / 60) * 60 as mts,
              sample_row.slot,
              sample_row.datid,
-             (-sample_row.data[data_idx])::int as wait_id,
+             -(sample_row.data[data_idx]::bigint) as wait_id,
              sample_row.data[data_idx + 2 + backend.n] as map_id
       from ash.sample as sample_row
       cross join generate_subscripts(sample_row.data, 1) as data_idx
@@ -6509,15 +6638,14 @@ begin
               * a real key without parsing.
               */
              when 'query_id' then decoded.qid::text
-             else coalesce(
-                    (select db.datname::text from pg_database as db
-                     where db.oid = decoded.datid),
-                    '<oid:' || decoded.datid || '>')
+             else coalesce(db.datname::text, '<oid:' || decoded.datid || '>')
            end,
            case when dimension = 'query_id' then decoded.qid else null end,
            count(*)::numeric,
            case when dimension = 'query_id' then decoded.datid end
     from decoded
+    left join pg_database as db
+      on dimension = 'database' and db.oid = decoded.datid
     group by 1, 2, 3, 5;
     return;
   end if;
@@ -6555,13 +6683,13 @@ begin
       from ash.rollup_1h as rollup_hour
       left join pg_database as db
         on db.oid = rollup_hour.datid
-      where rollup_hour.ts >= start_ts - 3540
-        and rollup_hour.ts < end_ts
+      where rollup_hour.ts >= start_ts::bigint - 3540
+        and rollup_hour.ts < end_ts::bigint
         and (v_datid is null or rollup_hour.datid = v_datid)
     ),
     grains as (
       select
-        (hours.ts + (minute_elem.idx - 1) * 60)::int4 as mts,
+        (hours.ts::bigint + (minute_elem.idx - 1) * 60)::int4 as mts,
         hours.database_key,
         minute_elem.mc::numeric as cnt
       from hours
@@ -6569,6 +6697,8 @@ begin
         with ordinality as minute_elem(mc, idx)
       where hours.has_minutes
         and minute_elem.mc is not null
+        and hours.ts::bigint + (minute_elem.idx - 1) * 60 >= start_ts::bigint
+        and hours.ts::bigint + (minute_elem.idx - 1) * 60 < end_ts::bigint
       union all
       select
         hours.ts,
@@ -6580,6 +6710,8 @@ begin
         )::numeric
       from hours
       where not hours.has_minutes
+        and hours.ts >= start_ts
+        and hours.ts < end_ts
     )
     select
       grains.mts,
@@ -6588,8 +6720,6 @@ begin
       sum(grains.cnt)::numeric,
       null::oid
     from grains
-    where grains.mts >= start_ts
-      and grains.mts < end_ts
     group by grains.mts, grains.database_key;
     return;
   end if;
@@ -6820,11 +6950,27 @@ declare
   v_coarser_query_history boolean;
   v_extrema_supported boolean;
   v_raw_start timestamptz;
-  v_has_pgss boolean := false;
+  v_period_start timestamptz;
+  v_period_end timestamptz;
+  v_filter_datid oid;
+  v_raw_slots smallint[];
+  v_covered_buckets int4[];
   v_pgss_schema text;
-  v_pgss_query_sql text;
+  v_pgss_batch_sql text;
   v_key_num bigint;
   v_datid oid;
+  v_has_lookup boolean := false;
+  v_row_count integer := 0;
+  v_idx integer;
+  v_keys text[] := '{}';
+  v_key_nums bigint[] := '{}';
+  v_datids oid[] := '{}';
+  v_avg_aas numeric[] := '{}';
+  v_peak_aas numeric[] := '{}';
+  v_p99_aas numeric[] := '{}';
+  v_backend_seconds numeric[] := '{}';
+  v_pcts numeric[] := '{}';
+  v_query_texts text[];
 begin
   if v_from > v_to then
     raise exception
@@ -6948,24 +7094,106 @@ begin
     / v_grain_secs * v_grain_secs
   )::int4;
   v_extrema_supported := v_grain_secs <= v_requested_bucket_secs;
+  v_period_start := ash.ts_to_timestamptz(v_start_ts);
+  v_period_end := ash.ts_to_timestamptz(v_end_ts);
 
   /*
-   * pgss presence/readability probe, schema-qualified from the catalog (#115):
-   * name resolution SKIPS search_path schemas the caller lacks USAGE on, so an
-   * unqualified reference could fall through to a planted
-   * public.pg_stat_statements and flip v_has_pgss on attacker data.
+   * Catalog-derived pgss schema (#115). Resolved once per call without a
+   * probing scan of pg_stat_statements (#318): the view materializes every
+   * entry and query text on each invocation, so probing costs a full read
+   * even when no returned keys need text.
    */
   v_pgss_schema := case when dimension = 'query_id'
                         then ash._pgss_schema() end;
-  if v_pgss_schema is not null then
-    begin
-      execute format('select 1 from %I.pg_stat_statements limit 1',
-                     v_pgss_schema);
-      v_pgss_query_sql := format(ash._pgss_query_text_sql(), v_pgss_schema);
-      v_has_pgss := true;
-    exception when others then
-      v_has_pgss := false;
-    end;
+
+  if v_read_source = 'none' or greatest(n, 0) = 0 then
+    return;
+  end if;
+
+  if database is not null then
+    select db.oid into v_filter_datid from pg_database as db
+    where db.datname = database;
+    if v_filter_datid is null then
+      return;
+    end if;
+  end if;
+
+  /*
+   * Zero-fill frame = the sampler-covered buckets, derived from the source's
+   * grain timestamps INDEPENDENT of dimension/wait/query filters (#6), without
+   * decoding sample.data[] or rollup wait_counts[] via _grain_counts().
+   * Branching in PL/pgSQL avoids opening ash.sample when reading rollups on a
+   * standby with an unlogged raw ring.
+   */
+  if v_read_source = 'raw' then
+    v_raw_slots := ash._active_slots_for_at(v_period_start, v_period_end);
+    select coalesce(
+      array_agg(distinct ((((sample_row.sample_ts / 60) * 60) / v_bucket_secs) * v_bucket_secs)::int4),
+      '{}'::int4[]
+    )
+    into v_covered_buckets
+    from ash.sample as sample_row
+    where sample_row.slot = any(v_raw_slots)
+      and sample_row.sample_ts >= v_start_ts
+      and sample_row.sample_ts < v_end_ts
+      and (v_filter_datid is null or sample_row.datid = v_filter_datid);
+  elsif v_read_source = 'rollup_1m' then
+    select coalesce(
+      array_agg(distinct ((((rollup_min.ts / 60) * 60) / v_bucket_secs) * v_bucket_secs)::int4),
+      '{}'::int4[]
+    )
+    into v_covered_buckets
+    from ash.rollup_1m as rollup_min
+    where rollup_min.ts >= v_start_ts
+      and rollup_min.ts < v_end_ts
+      and (v_filter_datid is null or rollup_min.datid = v_filter_datid);
+  elsif v_read_source = 'rollup_1h' then
+    select coalesce(
+      array_agg(distinct ((((rollup_hour.ts / 3600) * 3600) / v_bucket_secs) * v_bucket_secs)::int4),
+      '{}'::int4[]
+    )
+    into v_covered_buckets
+    from ash.rollup_1h as rollup_hour
+    where rollup_hour.ts >= v_start_ts
+      and rollup_hour.ts < v_end_ts
+      and (v_filter_datid is null or rollup_hour.datid = v_filter_datid);
+  elsif v_read_source = 'rollup_1h_minutes' and v_grain_secs = 60 then
+    select coalesce(
+      array_agg(distinct ((((rollup_hour.ts::bigint + (minute_elem.idx - 1) * 60) / 60 * 60)
+                          / v_bucket_secs) * v_bucket_secs)::int4),
+      '{}'::int4[]
+    )
+    into v_covered_buckets
+    from ash.rollup_1h as rollup_hour
+    cross join lateral unnest(rollup_hour.minute_counts)
+      with ordinality as minute_elem(mc, idx)
+    where rollup_hour.ts >= v_start_ts::bigint - 3540
+      and rollup_hour.ts < v_end_ts::bigint
+      and (v_filter_datid is null or rollup_hour.datid = v_filter_datid)
+      and minute_elem.mc is not null
+      and rollup_hour.ts::bigint + (minute_elem.idx - 1) * 60 >= v_start_ts::bigint
+      and rollup_hour.ts::bigint + (minute_elem.idx - 1) * 60 < v_end_ts::bigint;
+  else  -- rollup_1h_minutes with flat hours (v_grain_secs = 3600)
+    select coalesce(
+      array_agg(distinct ((((rollup_hour.ts / 3600) * 3600) / v_bucket_secs) * v_bucket_secs)::int4),
+      '{}'::int4[]
+    )
+    into v_covered_buckets
+    from ash.rollup_1h as rollup_hour
+    where rollup_hour.ts >= v_start_ts
+      and rollup_hour.ts < v_end_ts
+      and (v_filter_datid is null or rollup_hour.datid = v_filter_datid)
+      and (
+        not ash._minute_counts_valid(rollup_hour.minute_counts, rollup_hour.wait_counts)
+        or exists (
+          select from unnest(rollup_hour.minute_counts) as minute_elem(mc)
+          where minute_elem.mc is not null
+        )
+      );
+  end if;
+
+  if coalesce(cardinality(v_covered_buckets), 0) = 0 then
+    return;
   end if;
 
   for
@@ -7017,24 +7245,8 @@ begin
       keyed_grains.datid
     from keyed_grains
   ),
-  /*
-   * Zero-fill frame = the sampler-covered buckets, derived from the source's
-   * grain set INDEPENDENT of the dimension/filter (#6). Deriving it from the
-   * filtered rows made a key's p99 move when OTHER keys changed and disagree
-   * with ash.aas() for the same drill. database is the only filter that
-   * legitimately restricts coverage, so it is the only one passed here.
-   */
-  coverage_grains as (
-    select
-      (grain_row.ts / v_grain_secs) * v_grain_secs as gstart
-    from ash._grain_counts(v_start_ts, v_end_ts, v_read_source,
-           null, null, null, database) as grain_row
-    group by 1
-  ),
   covered as (
-    select distinct
-      (coverage_grains.gstart / v_bucket_secs) * v_bucket_secs as bstart
-    from coverage_grains
+    select bstart from unnest(v_covered_buckets) as bstart
   ),
   keys as (
     select keyed.key, max(keyed.key_num) as key_num, sum(keyed.cnt) as total,
@@ -7048,9 +7260,8 @@ begin
    * Only the returned top-N need per-bucket peak/p99, so for the default
    * avg ordering, limit before the cross-join zero-fill (bounds it to
    * N x covered buckets). peak/p99 ordering must rank on the per-bucket
-   * stats themselves, so it keeps every key through the zero-fill (same
-   * cost class as compare(), which already runs top with an unbounded
-   * limit) and cuts at the final ORDER BY.
+   * stats themselves, so it keeps every key through the zero-fill and cuts
+   * at the final ORDER BY.
    */
   top_keys as (
     select * from keys order by total desc
@@ -7095,9 +7306,8 @@ begin
     per_key.key_num,
     per_key.datid,
     v_source,
-    -- Generic plans must convert these bounds once, not once per key.
-    (select ash.ts_to_timestamptz(v_start_ts)),
-    (select ash.ts_to_timestamptz(v_end_ts)),
+    v_period_start,
+    v_period_end,
     v_bucket_secs * interval '1 second',
     per_key.avg_aas,
     per_key.peak_aas,
@@ -7113,22 +7323,108 @@ begin
            end desc, per_key.total desc
   limit greatest(n, 0)
   loop
-    query_text := null;
-    if dimension = 'query_id' and v_has_pgss
-       and v_key_num is not null and v_datid is not null then
-      -- Catalog-qualified lookup (#115); returns null on any
-      -- failure, never text from a shadowing relation. A NULL v_datid means
-      -- the key spans ASH databases, so attaching one database's text is unsafe.
-      -- Reuse this call's trusted schema. Do not repeat catalog discovery per key.
+    if v_pgss_schema is null then
+      query_text := null;
+      return next;
+    else
+      v_row_count := v_row_count + 1;
+      v_keys[v_row_count] := key;
+      v_key_nums[v_row_count] := v_key_num;
+      v_datids[v_row_count] := v_datid;
+      v_avg_aas[v_row_count] := avg_aas;
+      v_peak_aas[v_row_count] := peak_aas;
+      v_p99_aas[v_row_count] := p99_aas;
+      v_backend_seconds[v_row_count] := backend_seconds;
+      v_pcts[v_row_count] := pct;
+      if v_key_num is not null and v_datid is not null then
+        v_has_lookup := true;
+      end if;
+    end if;
+  end loop;
+
+  if v_row_count > 0 then
+    if v_has_lookup then
+      /*
+       * Single catalog-qualified scan of pg_stat_statements for all returned
+       * keys (#115, #318). A NULL v_datid means the key spans ASH databases,
+       * so attaching one database's text is unsafe and distinct_req skips it.
+       * Reuses the shared attribution template (ash._pgss_query_text_sql())
+       * over the pre-filtered slice; any failure leaves query_text NULL —
+       * degraded, never spoofed.
+       */
       begin
-        execute v_pgss_query_sql
-          into query_text using 100, v_key_num, v_datid;
+        v_pgss_batch_sql := format(
+          'with raw_req as ('
+          '  select req.ord, req.queryid, req.dbid '
+          '  from unnest($2::bigint[], $3::oid[]) '
+          '    with ordinality as req(queryid, dbid, ord)'
+          '), '
+          'distinct_req as ('
+          '  select distinct raw_req.queryid as req_qid, raw_req.dbid as req_dbid '
+          '  from raw_req '
+          '  where raw_req.queryid is not null '
+          '    and raw_req.dbid is not null'
+          '), '
+          'pgss_slice as materialized ('
+          '  select pgss.queryid, pgss.dbid, pgss.query '
+          '  from %1$I.pg_stat_statements as pgss '
+          '  where pgss.queryid = any(array(select distinct req_qid from distinct_req)) '
+          '    and pgss.dbid = any(array(select distinct req_dbid from distinct_req))'
+          '), '
+          'resolved(queryid, dbid, query_text) as ('
+          '  %2$s'
+          ') '
+          'select array_agg(resolved.query_text order by raw_req.ord) '
+          'from raw_req '
+          'left join resolved '
+          '  on resolved.queryid = raw_req.queryid '
+          ' and resolved.dbid = raw_req.dbid',
+          v_pgss_schema,
+          replace(
+            replace(
+              regexp_replace(
+                regexp_replace(
+                  regexp_replace(
+                    ash._pgss_query_text_sql(),
+                    '^\s*select\s+',
+                    'select req.req_qid, req.req_dbid, ',
+                    'i'
+                  ),
+                  '\s+from\s+%I\.pg_stat_statements\s+',
+                  ' from distinct_req as req '
+                  'join pgss_slice '
+                  '  on pgss_slice.queryid = req.req_qid '
+                  ' and pgss_slice.dbid = req.req_dbid ',
+                  'i'
+                ),
+                '\s+having\s+',
+                ' group by req.req_qid, req.req_dbid having ',
+                'i'
+              ),
+              '$2', 'req.req_qid'
+            ),
+            '$3', 'req.req_dbid'
+          )
+        );
+        execute v_pgss_batch_sql
+          into v_query_texts using 100, v_key_nums, v_datids;
       exception when others then
-        query_text := null;
+        v_query_texts := null;
       end;
     end if;
-    return next;
-  end loop;
+
+    for v_idx in 1..v_row_count loop
+      key := v_keys[v_idx];
+      query_text := case when v_query_texts is not null
+                         then v_query_texts[v_idx] end;
+      avg_aas := v_avg_aas[v_idx];
+      peak_aas := v_peak_aas[v_idx];
+      p99_aas := v_p99_aas[v_idx];
+      backend_seconds := v_backend_seconds[v_idx];
+      pct := v_pcts[v_idx];
+      return next;
+    end loop;
+  end if;
 end;
 $$;
 
@@ -7189,25 +7485,80 @@ declare
   v_to2 timestamptz := coalesce(until_2, now());
   v_aas1 record;
   v_aas2 record;
-  v_cov1 boolean;
-  v_cov2 boolean;
+  v_cov1 boolean := false;
+  v_cov2 boolean := false;
   v_start1 int4;
   v_end1 int4;
   v_start2 int4;
   v_end2 int4;
+  v_pstart1 timestamptz;
+  v_pend1 timestamptz;
+  v_pstart2 timestamptz;
+  v_pend2 timestamptz;
   v_requested_bucket_secs numeric;
   v_effective_bucket_secs1 int4;
   v_effective_bucket_secs2 int4;
   v_grain1 int4;
   v_grain2 int4;
+  v_si numeric;
   v_source1 text;
   v_source2 text;
+  v_read_source1 text;
+  v_read_source2 text;
   v_datid oid;
+  v_tie boolean;
   v_exact_query boolean;
+  v_coarser boolean;
+  v_raw_start timestamptz;
   v_extrema_mismatch boolean;
+  v_compute_extrema boolean;
+  v_need_covered boolean;
+  v_win integer;
+  v_cur_read_source text;
+  v_cur_grain int4;
+  v_cur_start int4;
+  v_cur_end int4;
+  v_cur_bucket int4;
+  v_cur_pstart timestamptz;
+  v_cur_pend timestamptz;
+  v_cur_slots smallint[];
+  v_cur_cov boolean;
+  v_cur_covered int4[];
+  v_covered1 int4[] := '{}';
+  v_covered2 int4[] := '{}';
+  v_pgss_schema text;
+  v_pgss_batch_sql text;
+  v_w1_present boolean;
+  v_w2_present boolean;
+  v_w1_qid bigint;
+  v_w1_datid oid;
+  v_w2_qid bigint;
+  v_w2_datid oid;
+  v_has_lookup boolean := false;
+  v_row_count integer := 0;
+  v_idx integer;
+  v_keys text[] := '{}';
+  v_w1_presents boolean[] := '{}';
+  v_w2_presents boolean[] := '{}';
+  v_w1_qids bigint[] := '{}';
+  v_w1_datids oid[] := '{}';
+  v_w2_qids bigint[] := '{}';
+  v_w2_datids oid[] := '{}';
+  v_avg_aas_1s numeric[] := '{}';
+  v_avg_aas_2s numeric[] := '{}';
+  v_avg_deltas numeric[] := '{}';
+  v_peak_aas_1s numeric[] := '{}';
+  v_peak_aas_2s numeric[] := '{}';
+  v_p99_aas_1s numeric[] := '{}';
+  v_p99_aas_2s numeric[] := '{}';
+  v_pct_1s numeric[] := '{}';
+  v_pct_2s numeric[] := '{}';
+  v_query_texts text[];
+  v_t1 text;
+  v_t2 text;
 begin
   -- validate here, in compare's own frame, so the error names ash.compare
-  -- and never leaks the internal delegation to ash.top.
+  -- and never leaks internal helpers.
   if dimension is not null
      and dimension not in (
            'wait_event_type', 'wait_event', 'query_id', 'database'
@@ -7226,214 +7577,62 @@ begin
       'ash.compare: since_2 must be less than or equal to until_2';
   end if;
 
-  /*
-   * Scalar coverage probe and shared input validation. Dimensional reads
-   * recheck coverage below, after planning their own bounds and read grain.
-   * An uncovered window must not produce a delta against a fake zero.
-   */
-  begin
-    select * into v_aas1 from ash.aas(v_from1, v_to1,
-      wait_event_type, wait_event, query_id, database, bucket);
-    select * into v_aas2 from ash.aas(v_from2, v_to2,
-      wait_event_type, wait_event, query_id, database, bucket);
-  exception when invalid_parameter_value then
-    if sqlerrm like 'ash.aas: bucket %' then
-      raise exception 'ash.compare:%', substr(sqlerrm, 9) using errcode = '22023';
-    end if;
-    raise;
-  end;
-  v_cov1 := v_aas1.buckets_with_data > 0;
-  v_cov2 := v_aas2.buckets_with_data > 0;
-  /*
-   * The displayed bucket can be the same even when one side consists of one
-   * retained hour average and the other consists of minute observations.
-   * Track that underlying read grain separately: equal bucket labels alone
-   * do not make the extrema distributions comparable.
-   */
-  v_grain1 := case
-    when v_aas1.source in ('rollup_1h', 'rollup_1h_flat')
-         and (
-           v_aas1.source = 'rollup_1h_flat'
-           or wait_event_type is not null
-           or wait_event is not null
-           or query_id is not null
-         ) then 3600
-    else 60
-  end;
-  v_grain2 := case
-    when v_aas2.source in ('rollup_1h', 'rollup_1h_flat')
-         and (
-           v_aas2.source = 'rollup_1h_flat'
-           or wait_event_type is not null
-           or wait_event is not null
-           or query_id is not null
-         ) then 3600
-    else 60
-  end;
-
-  if dimension is not null then
-    /*
-     * Plan the dimensional windows independently. This cannot reuse aas()'s
-     * effective grain: an unfiltered scalar rollup_1h read can use minute_counts
-     * while a wait/query breakdown over that same physical source is hourly.
-     */
-    v_requested_bucket_secs := extract(epoch from bucket);
-    v_start1 := (ash.ts_from_timestamptz(date_trunc('minute', v_from1, 'UTC')) / 60) * 60;
-    v_end1 := (ash.ts_from_timestamptz(date_trunc('minute', v_to1, 'UTC')) / 60) * 60;
-    if v_end1 <= v_start1 then
-      v_end1 := least(v_start1::bigint + 60, 2147483647)::int4;
-    end if;
-    v_start2 := (ash.ts_from_timestamptz(date_trunc('minute', v_from2, 'UTC')) / 60) * 60;
-    v_end2 := (ash.ts_from_timestamptz(date_trunc('minute', v_to2, 'UTC')) / 60) * 60;
-    if v_end2 <= v_start2 then
-      v_end2 := least(v_start2::bigint + 60, 2147483647)::int4;
-    end if;
-
-    v_exact_query := query_id is not null
-                     or (
-                       dimension = 'query_id'
-                       and (
-                         wait_event_type is not null
-                         or wait_event is not null
-                       )
-                     );
-
-    if v_exact_query then
-      perform ash._require_raw_ring('exact query attribution');
-      v_source1 := 'raw';
-      v_source2 := 'raw';
-    else
-      v_source1 := ash._pick_source_agg(
-        ash.ts_to_timestamptz(v_start1),
-        ash.ts_to_timestamptz(v_end1)
-      );
-      v_source2 := ash._pick_source_agg(
-        ash.ts_to_timestamptz(v_start2),
-        ash.ts_to_timestamptz(v_end2)
-      );
-    end if;
-    v_grain1 := case when v_source1 = 'rollup_1h' then 3600 else 60 end;
-    v_grain2 := case when v_source2 = 'rollup_1h' then 3600 else 60 end;
-
-    if v_source1 = 'rollup_1h'
-       and dimension = 'database'
-       and wait_event_type is null
-       and wait_event is null
-       and query_id is null then
-      if ash._rollup_1h_has_flat(v_start1, v_end1, database) then
-        v_source1 := 'rollup_1h_flat';
-      else
-        v_grain1 := 60;
-      end if;
-    end if;
-    if v_source2 = 'rollup_1h'
-       and dimension = 'database'
-       and wait_event_type is null
-       and wait_event is null
-       and query_id is null then
-      if ash._rollup_1h_has_flat(v_start2, v_end2, database) then
-        v_source2 := 'rollup_1h_flat';
-      else
-        v_grain2 := 60;
-      end if;
-    end if;
-
-    if v_grain1 = 3600 then
-      v_start1 := ((v_start1::bigint / 3600) * 3600)::int4;
-      v_end1 := least(
-        ((v_end1::bigint + 3599) / 3600) * 3600,
-        2147483647
-      )::int4;
-    end if;
-    if v_grain2 = 3600 then
-      v_start2 := ((v_start2::bigint / 3600) * 3600)::int4;
-      v_end2 := least(
-        ((v_end2::bigint + 3599) / 3600) * 3600,
-        2147483647
-      )::int4;
-    end if;
-    if ceil(v_requested_bucket_secs) > least(
-         (2147483647 / v_grain1) * v_grain1,
-         (2147483647 / v_grain2) * v_grain2
-       ) then
-      raise exception 'ash.compare: bucket exceeds the supported range after grain alignment, got %', bucket
-        using errcode = '22023';
-    end if;
-    v_effective_bucket_secs1 := (
-      (
-        greatest(ceil(v_requested_bucket_secs)::int4, v_grain1)::bigint
-        + v_grain1 - 1
-      )
-      / v_grain1 * v_grain1
-    )::int4;
-    v_effective_bucket_secs2 := (
-      (
-        greatest(ceil(v_requested_bucket_secs)::int4, v_grain2)::bigint
-        + v_grain2 - 1
-      )
-      / v_grain2 * v_grain2
-    )::int4;
-    v_extrema_mismatch :=
-      v_grain1 <> v_grain2
-      or v_effective_bucket_secs1 <> v_effective_bucket_secs2;
-
-    -- Minute rollup plans share aas() coverage, including sparse database detail.
-    -- Raw and hourly plans need only source-row existence, not decoded counts.
-    select db.oid into v_datid from pg_database as db where db.datname = database;
-    select case
-      when v_source1 = 'raw' then exists (
-        select from ash.sample as s
-        where s.slot = any((select ash._active_slots_for_at(
-          ash.ts_to_timestamptz(v_start1), ash.ts_to_timestamptz(v_end1)))::smallint[])
-          and s.sample_ts >= v_start1 and s.sample_ts < v_end1
-          and (database is null or s.datid = v_datid)
-      )
-      when v_grain1 = 3600 then exists (
-        select from ash.rollup_1h as h
-        where h.ts >= v_start1 and h.ts < v_end1
-          and (database is null or h.datid = v_datid)
-      )
-      else v_cov1
-    end into v_cov1;
-    select case
-      when v_source2 = 'raw' then exists (
-        select from ash.sample as s
-        where s.slot = any((select ash._active_slots_for_at(
-          ash.ts_to_timestamptz(v_start2), ash.ts_to_timestamptz(v_end2)))::smallint[])
-          and s.sample_ts >= v_start2 and s.sample_ts < v_end2
-          and (database is null or s.datid = v_datid)
-      )
-      when v_grain2 = 3600 then exists (
-        select from ash.rollup_1h as h
-        where h.ts >= v_start2 and h.ts < v_end2
-          and (database is null or h.datid = v_datid)
-      )
-      else v_cov2
-    end into v_cov2;
-  end if;
-
-  if not v_cov1 then
-    raise notice
-      'ash.compare: window 1 (% to %) has no data coverage — its columns '
-      'and avg_delta are NULL, not zero. Check retention with ash.status() '
-      'before reading a delta as a change.',
-      case when dimension is null then v_aas1.period_start
-           else ash.ts_to_timestamptz(v_start1) end,
-      case when dimension is null then v_aas1.period_end
-           else ash.ts_to_timestamptz(v_end1) end;
-  end if;
-  if not v_cov2 then
-    raise notice
-      'ash.compare: window 2 (% to %) has no data coverage — its columns '
-      'and avg_delta are NULL, not zero. Check retention with ash.status() '
-      'before reading a delta as a change.',
-      case when dimension is null then v_aas2.period_start
-           else ash.ts_to_timestamptz(v_start2) end,
-      case when dimension is null then v_aas2.period_end
-           else ash.ts_to_timestamptz(v_end2) end;
-  end if;
-
   if dimension is null then
+    begin
+      select * into v_aas1 from ash.aas(v_from1, v_to1,
+        wait_event_type, wait_event, query_id, database, bucket);
+      select * into v_aas2 from ash.aas(v_from2, v_to2,
+        wait_event_type, wait_event, query_id, database, bucket);
+    exception when invalid_parameter_value then
+      if sqlerrm like 'ash.aas: bucket %' then
+        raise exception 'ash.compare:%', substr(sqlerrm, 9) using errcode = '22023';
+      end if;
+      raise;
+    end;
+    v_cov1 := v_aas1.buckets_with_data > 0;
+    v_cov2 := v_aas2.buckets_with_data > 0;
+    /*
+     * The displayed bucket can be the same even when one side consists of one
+     * retained hour average and the other consists of minute observations.
+     * Track that underlying read grain separately: equal bucket labels alone
+     * do not make the extrema distributions comparable.
+     */
+    v_grain1 := case
+      when v_aas1.source in ('rollup_1h', 'rollup_1h_flat')
+           and (
+             v_aas1.source = 'rollup_1h_flat'
+             or wait_event_type is not null
+             or wait_event is not null
+             or query_id is not null
+           ) then 3600
+      else 60
+    end;
+    v_grain2 := case
+      when v_aas2.source in ('rollup_1h', 'rollup_1h_flat')
+           and (
+             v_aas2.source = 'rollup_1h_flat'
+             or wait_event_type is not null
+             or wait_event is not null
+             or query_id is not null
+           ) then 3600
+      else 60
+    end;
+
+    if not v_cov1 then
+      raise notice
+        'ash.compare: window 1 (% to %) has no data coverage — its columns '
+        'and avg_delta are NULL, not zero. Check retention with ash.status() '
+        'before reading a delta as a change.',
+        v_aas1.period_start, v_aas1.period_end;
+    end if;
+    if not v_cov2 then
+      raise notice
+        'ash.compare: window 2 (% to %) has no data coverage — its columns '
+        'and avg_delta are NULL, not zero. Check retention with ash.status() '
+        'before reading a delta as a change.',
+        v_aas2.period_start, v_aas2.period_end;
+    end if;
+
     v_extrema_mismatch :=
       v_grain1 <> v_grain2
       or v_aas1.effective_bucket <> v_aas2.effective_bucket;
@@ -7464,55 +7663,663 @@ begin
     return;
   end if;
 
-  return query
-  with window1 as (
-    select * from ash.top(dimension, v_from1, v_to1,
-      wait_event_type, wait_event, query_id, database, 2147483647, bucket)
+  /*
+   * Dimensional compare: plan both windows directly without running two extra
+   * ash.aas() scans or fetching unbounded ash.top() extrema/query_text for
+   * keys that LIMIT n discards.
+   */
+  v_requested_bucket_secs := extract(epoch from bucket);
+  if v_requested_bucket_secs is null or v_requested_bucket_secs < 60 then
+    raise exception 'bucket must be at least 1 minute, got %', bucket;
+  end if;
+  if ceil(v_requested_bucket_secs) > 2147483647 then
+    raise exception 'ash.compare: bucket exceeds 2147483647 seconds, got %', bucket
+      using errcode = '22023';
+  end if;
+
+  v_start1 := (ash.ts_from_timestamptz(date_trunc('minute', v_from1, 'UTC')) / 60) * 60;
+  v_end1 := (ash.ts_from_timestamptz(date_trunc('minute', v_to1, 'UTC')) / 60) * 60;
+  if v_end1 <= v_start1 then
+    v_end1 := least(v_start1::bigint + 60, 2147483647)::int4;
+  end if;
+  v_start2 := (ash.ts_from_timestamptz(date_trunc('minute', v_from2, 'UTC')) / 60) * 60;
+  v_end2 := (ash.ts_from_timestamptz(date_trunc('minute', v_to2, 'UTC')) / 60) * 60;
+  if v_end2 <= v_start2 then
+    v_end2 := least(v_start2::bigint + 60, 2147483647)::int4;
+  end if;
+
+  v_si := ash._sample_interval_secs();
+
+  v_tie := (dimension in ('wait_event_type', 'wait_event')
+            and query_id is not null)
+        or (dimension = 'query_id'
+            and (wait_event_type is not null or wait_event is not null))
+        or (dimension = 'database' and query_id is not null
+            and (wait_event_type is not null or wait_event is not null));
+  v_exact_query := query_id is not null
+                   or (
+                     dimension = 'query_id'
+                     and (
+                       wait_event_type is not null
+                       or wait_event is not null
+                     )
+                   );
+
+  if v_exact_query then
+    perform ash._require_raw_ring('exact query attribution');
+    v_source1 := 'raw';
+    v_source2 := 'raw';
+
+    v_coarser := ash._exact_query_uses_coarser(v_start1, v_end1, database);
+    if v_tie or v_coarser then
+      v_raw_start := case
+        when v_coarser then ash._raw_oldest_sample()
+        else ash._raw_retention_start()
+      end;
+      perform ash._raise_tie_retention(v_raw_start, v_start1, v_end1, v_from1);
+    end if;
+
+    v_coarser := ash._exact_query_uses_coarser(v_start2, v_end2, database);
+    if v_tie or v_coarser then
+      v_raw_start := case
+        when v_coarser then ash._raw_oldest_sample()
+        else ash._raw_retention_start()
+      end;
+      perform ash._raise_tie_retention(v_raw_start, v_start2, v_end2, v_from2);
+    end if;
+  else
+    v_source1 := ash._pick_source_agg(
+      ash.ts_to_timestamptz(v_start1),
+      ash.ts_to_timestamptz(v_end1)
+    );
+    v_source2 := ash._pick_source_agg(
+      ash.ts_to_timestamptz(v_start2),
+      ash.ts_to_timestamptz(v_end2)
+    );
+  end if;
+  v_read_source1 := v_source1;
+  v_read_source2 := v_source2;
+  v_grain1 := case when v_source1 = 'rollup_1h' then 3600 else 60 end;
+  v_grain2 := case when v_source2 = 'rollup_1h' then 3600 else 60 end;
+
+  if v_source1 = 'rollup_1h'
+     and dimension = 'database'
+     and wait_event_type is null
+     and wait_event is null
+     and query_id is null then
+    v_read_source1 := 'rollup_1h_minutes';
+    if ash._rollup_1h_has_flat(v_start1, v_end1, database) then
+      v_source1 := 'rollup_1h_flat';
+    else
+      v_grain1 := 60;
+    end if;
+  end if;
+  if v_source2 = 'rollup_1h'
+     and dimension = 'database'
+     and wait_event_type is null
+     and wait_event is null
+     and query_id is null then
+    v_read_source2 := 'rollup_1h_minutes';
+    if ash._rollup_1h_has_flat(v_start2, v_end2, database) then
+      v_source2 := 'rollup_1h_flat';
+    else
+      v_grain2 := 60;
+    end if;
+  end if;
+
+  if v_grain1 = 3600 then
+    v_start1 := ((v_start1::bigint / 3600) * 3600)::int4;
+    v_end1 := least(
+      ((v_end1::bigint + 3599) / 3600) * 3600,
+      2147483647
+    )::int4;
+  end if;
+  if v_grain2 = 3600 then
+    v_start2 := ((v_start2::bigint / 3600) * 3600)::int4;
+    v_end2 := least(
+      ((v_end2::bigint + 3599) / 3600) * 3600,
+      2147483647
+    )::int4;
+  end if;
+
+  if ceil(v_requested_bucket_secs) > least(
+       (2147483647 / v_grain1) * v_grain1,
+       (2147483647 / v_grain2) * v_grain2
+     ) then
+    raise exception 'ash.compare: bucket exceeds the supported range after grain alignment, got %', bucket
+      using errcode = '22023';
+  end if;
+  v_effective_bucket_secs1 := (
+    (
+      greatest(ceil(v_requested_bucket_secs)::int4, v_grain1)::bigint
+      + v_grain1 - 1
+    )
+    / v_grain1 * v_grain1
+  )::int4;
+  v_effective_bucket_secs2 := (
+    (
+      greatest(ceil(v_requested_bucket_secs)::int4, v_grain2)::bigint
+      + v_grain2 - 1
+    )
+    / v_grain2 * v_grain2
+  )::int4;
+  v_extrema_mismatch :=
+    v_grain1 <> v_grain2
+    or v_effective_bucket_secs1 <> v_effective_bucket_secs2;
+  v_compute_extrema := not v_extrema_mismatch and v_grain1 <= v_requested_bucket_secs;
+  v_need_covered := v_compute_extrema and greatest(n, 0) > 0;
+  v_pstart1 := ash.ts_to_timestamptz(v_start1);
+  v_pend1 := ash.ts_to_timestamptz(v_end1);
+  v_pstart2 := ash.ts_to_timestamptz(v_start2);
+  v_pend2 := ash.ts_to_timestamptz(v_end2);
+
+  /*
+   * Check window coverage (and gather covered buckets when extrema are needed)
+   * using PL/pgSQL branches so ash.sample is never opened when reading rollups
+   * on a standby with an unlogged raw ring.
+   */
+  if database is not null then
+    select db.oid into v_datid from pg_database as db where db.datname = database;
+  end if;
+
+  if database is null or v_datid is not null then
+    for v_win in 1..2 loop
+      if v_win = 1 then
+        v_cur_read_source := v_read_source1;
+        v_cur_grain := v_grain1;
+        v_cur_start := v_start1;
+        v_cur_end := v_end1;
+        v_cur_bucket := v_effective_bucket_secs1;
+        v_cur_pstart := v_pstart1;
+        v_cur_pend := v_pend1;
+      else
+        v_cur_read_source := v_read_source2;
+        v_cur_grain := v_grain2;
+        v_cur_start := v_start2;
+        v_cur_end := v_end2;
+        v_cur_bucket := v_effective_bucket_secs2;
+        v_cur_pstart := v_pstart2;
+        v_cur_pend := v_pend2;
+      end if;
+      v_cur_cov := false;
+      v_cur_covered := '{}'::int4[];
+
+      if v_cur_read_source = 'raw' then
+        v_cur_slots := ash._active_slots_for_at(v_cur_pstart, v_cur_pend);
+        if v_need_covered then
+          select coalesce(
+            array_agg(distinct ((((sample_row.sample_ts / 60) * 60) / v_cur_bucket) * v_cur_bucket)::int4),
+            '{}'::int4[]
+          ) into v_cur_covered
+          from ash.sample as sample_row
+          where sample_row.slot = any(v_cur_slots)
+            and sample_row.sample_ts >= v_cur_start
+            and sample_row.sample_ts < v_cur_end
+            and (v_datid is null or sample_row.datid = v_datid);
+          v_cur_cov := coalesce(cardinality(v_cur_covered), 0) > 0;
+        else
+          select exists (
+            select from ash.sample as sample_row
+            where sample_row.slot = any(v_cur_slots)
+              and sample_row.sample_ts >= v_cur_start
+              and sample_row.sample_ts < v_cur_end
+              and (v_datid is null or sample_row.datid = v_datid)
+          ) into v_cur_cov;
+        end if;
+      elsif v_cur_read_source = 'rollup_1m' then
+        if v_need_covered then
+          select coalesce(
+            array_agg(distinct ((((rollup_min.ts / 60) * 60) / v_cur_bucket) * v_cur_bucket)::int4),
+            '{}'::int4[]
+          ) into v_cur_covered
+          from ash.rollup_1m as rollup_min
+          where rollup_min.ts >= v_cur_start and rollup_min.ts < v_cur_end
+            and (v_datid is null or rollup_min.datid = v_datid);
+          v_cur_cov := coalesce(cardinality(v_cur_covered), 0) > 0;
+        else
+          select exists (
+            select from ash.rollup_1m as rollup_min
+            where rollup_min.ts >= v_cur_start and rollup_min.ts < v_cur_end
+              and (v_datid is null or rollup_min.datid = v_datid)
+          ) into v_cur_cov;
+        end if;
+      elsif v_cur_read_source = 'rollup_1h' then
+        if v_need_covered then
+          select coalesce(
+            array_agg(distinct ((((rollup_hour.ts / 3600) * 3600) / v_cur_bucket) * v_cur_bucket)::int4),
+            '{}'::int4[]
+          ) into v_cur_covered
+          from ash.rollup_1h as rollup_hour
+          where rollup_hour.ts >= v_cur_start and rollup_hour.ts < v_cur_end
+            and (v_datid is null or rollup_hour.datid = v_datid);
+          v_cur_cov := coalesce(cardinality(v_cur_covered), 0) > 0;
+        else
+          select exists (
+            select from ash.rollup_1h as rollup_hour
+            where rollup_hour.ts >= v_cur_start and rollup_hour.ts < v_cur_end
+              and (v_datid is null or rollup_hour.datid = v_datid)
+          ) into v_cur_cov;
+        end if;
+      elsif v_cur_read_source = 'rollup_1h_minutes' and v_cur_grain = 60 then
+        if v_need_covered then
+          select coalesce(
+            array_agg(distinct ((((rollup_hour.ts::bigint + (minute_elem.idx - 1) * 60) / 60 * 60)
+                                / v_cur_bucket) * v_cur_bucket)::int4),
+            '{}'::int4[]
+          ) into v_cur_covered
+          from ash.rollup_1h as rollup_hour
+          cross join lateral unnest(rollup_hour.minute_counts)
+            with ordinality as minute_elem(mc, idx)
+          where rollup_hour.ts >= v_cur_start::bigint - 3540
+            and rollup_hour.ts < v_cur_end::bigint
+            and (v_datid is null or rollup_hour.datid = v_datid)
+            and minute_elem.mc is not null
+            and rollup_hour.ts::bigint + (minute_elem.idx - 1) * 60 >= v_cur_start::bigint
+            and rollup_hour.ts::bigint + (minute_elem.idx - 1) * 60 < v_cur_end::bigint;
+          v_cur_cov := coalesce(cardinality(v_cur_covered), 0) > 0;
+        else
+          select exists (
+            select from ash.rollup_1h as rollup_hour
+            cross join lateral unnest(rollup_hour.minute_counts)
+              with ordinality as minute_elem(mc, idx)
+            where rollup_hour.ts >= v_cur_start::bigint - 3540
+              and rollup_hour.ts < v_cur_end::bigint
+              and (v_datid is null or rollup_hour.datid = v_datid)
+              and minute_elem.mc is not null
+              and rollup_hour.ts::bigint + (minute_elem.idx - 1) * 60 >= v_cur_start::bigint
+              and rollup_hour.ts::bigint + (minute_elem.idx - 1) * 60 < v_cur_end::bigint
+          ) into v_cur_cov;
+        end if;
+      elsif v_cur_read_source = 'rollup_1h_minutes' then
+        if v_need_covered then
+          select coalesce(
+            array_agg(distinct ((((rollup_hour.ts / 3600) * 3600) / v_cur_bucket) * v_cur_bucket)::int4),
+            '{}'::int4[]
+          ) into v_cur_covered
+          from ash.rollup_1h as rollup_hour
+          where rollup_hour.ts >= v_cur_start and rollup_hour.ts < v_cur_end
+            and (v_datid is null or rollup_hour.datid = v_datid)
+            and (
+              not ash._minute_counts_valid(rollup_hour.minute_counts, rollup_hour.wait_counts)
+              or exists (
+                select from unnest(rollup_hour.minute_counts) as minute_elem(mc)
+                where minute_elem.mc is not null
+              )
+            );
+          v_cur_cov := coalesce(cardinality(v_cur_covered), 0) > 0;
+        else
+          select exists (
+            select from ash.rollup_1h as rollup_hour
+            where rollup_hour.ts >= v_cur_start and rollup_hour.ts < v_cur_end
+              and (v_datid is null or rollup_hour.datid = v_datid)
+          ) into v_cur_cov;
+        end if;
+      end if;
+
+      if v_win = 1 then
+        v_cov1 := v_cur_cov;
+        v_covered1 := v_cur_covered;
+      else
+        v_cov2 := v_cur_cov;
+        v_covered2 := v_cur_covered;
+      end if;
+    end loop;
+  end if;
+
+  if not v_cov1 then
+    raise notice
+      'ash.compare: window 1 (% to %) has no data coverage — its columns '
+      'and avg_delta are NULL, not zero. Check retention with ash.status() '
+      'before reading a delta as a change.',
+      v_pstart1, v_pend1;
+  end if;
+  if not v_cov2 then
+    raise notice
+      'ash.compare: window 2 (% to %) has no data coverage — its columns '
+      'and avg_delta are NULL, not zero. Check retention with ash.status() '
+      'before reading a delta as a change.',
+      v_pstart2, v_pend2;
+  end if;
+
+  v_pgss_schema := case when dimension = 'query_id'
+                        then ash._pgss_schema() end;
+
+  if (not v_cov1 and not v_cov2) or greatest(n, 0) = 0 then
+    return;
+  end if;
+
+  source_1 := v_source1;
+  source_2 := v_source2;
+  period_start_1 := v_pstart1;
+  period_end_1 := v_pend1;
+  period_start_2 := v_pstart2;
+  period_end_2 := v_pend2;
+  effective_bucket_1 := v_effective_bucket_secs1 * interval '1 second';
+  effective_bucket_2 := v_effective_bucket_secs2 * interval '1 second';
+
+  for
+    key,
+    v_w1_present,
+    v_w2_present,
+    v_w1_qid,
+    v_w1_datid,
+    v_w2_qid,
+    v_w2_datid,
+    avg_aas_1,
+    avg_aas_2,
+    avg_delta,
+    peak_aas_1,
+    peak_aas_2,
+    p99_aas_1,
+    p99_aas_2,
+    pct_1,
+    pct_2
+  in
+  with w1_keyed as materialized (
+    select
+      (((grain_row.ts / v_grain1) * v_grain1) / v_effective_bucket_secs1)
+        * v_effective_bucket_secs1 as bstart,
+      grain_row.key,
+      grain_row.key_num,
+      grain_row.cnt,
+      grain_row.datid
+    from ash._grain_by(v_start1, v_end1, v_read_source1, dimension,
+           wait_event_type, wait_event, query_id, database) as grain_row
+    where v_cov1
   ),
-  window2 as (
-    select * from ash.top(dimension, v_from2, v_to2,
-      wait_event_type, wait_event, query_id, database, 2147483647, bucket)
+  w2_keyed as materialized (
+    select
+      (((grain_row.ts / v_grain2) * v_grain2) / v_effective_bucket_secs2)
+        * v_effective_bucket_secs2 as bstart,
+      grain_row.key,
+      grain_row.key_num,
+      grain_row.cnt,
+      grain_row.datid
+    from ash._grain_by(v_start2, v_end2, v_read_source2, dimension,
+           wait_event_type, wait_event, query_id, database) as grain_row
+    where v_cov2
+  ),
+  w1_keys as (
+    select
+      w1_keyed.key,
+      max(w1_keyed.key_num) as key_num,
+      sum(w1_keyed.cnt) as total,
+      case when count(distinct w1_keyed.datid) = 1
+           then min(w1_keyed.datid) end as datid
+    from w1_keyed
+    group by w1_keyed.key
+    having sum(w1_keyed.cnt) > 0
+  ),
+  w1_grand as (
+    select coalesce(sum(total), 0) as grand_total from w1_keys
+  ),
+  w1_agg as (
+    select
+      w1_keys.key,
+      w1_keys.key_num,
+      w1_keys.datid,
+      round(w1_keys.total * v_si / (v_end1 - v_start1)::numeric, 2) as avg_aas,
+      round(w1_keys.total * 100.0 / nullif(w1_grand.grand_total, 0), 2) as pct
+    from w1_keys
+    cross join w1_grand
+  ),
+  w2_keys as (
+    select
+      w2_keyed.key,
+      max(w2_keyed.key_num) as key_num,
+      sum(w2_keyed.cnt) as total,
+      case when count(distinct w2_keyed.datid) = 1
+           then min(w2_keyed.datid) end as datid
+    from w2_keyed
+    group by w2_keyed.key
+    having sum(w2_keyed.cnt) > 0
+  ),
+  w2_grand as (
+    select coalesce(sum(total), 0) as grand_total from w2_keys
+  ),
+  w2_agg as (
+    select
+      w2_keys.key,
+      w2_keys.key_num,
+      w2_keys.datid,
+      round(w2_keys.total * v_si / (v_end2 - v_start2)::numeric, 2) as avg_aas,
+      round(w2_keys.total * 100.0 / nullif(w2_grand.grand_total, 0), 2) as pct
+    from w2_keys
+    cross join w2_grand
+  ),
+  /*
+   * Rank and LIMIT n BEFORE zero-filling peak/p99 and BEFORE pgss lookup.
+   * NULL-safe full outer join: raw uncaptured attribution and the broader
+   * rollup residual both keep a NULL key and must pair like any named query.
+   */
+  top_pairs as materialized (
+    select
+      row_number() over (
+        order by abs(coalesce(w2_agg.avg_aas, 0) - coalesce(w1_agg.avg_aas, 0)) desc
+      ) as pair_ord,
+      coalesce(w1_agg.key, w2_agg.key) as key,
+      (w1_agg.avg_aas is not null) as w1_present,
+      (w2_agg.avg_aas is not null) as w2_present,
+      w1_agg.key as w1_key,
+      w2_agg.key as w2_key,
+      w1_agg.key_num as w1_qid,
+      w1_agg.datid as w1_datid,
+      w2_agg.key_num as w2_qid,
+      w2_agg.datid as w2_datid,
+      w1_agg.avg_aas as avg_aas_1,
+      w2_agg.avg_aas as avg_aas_2,
+      case when v_cov1 and v_cov2
+           then round(coalesce(w2_agg.avg_aas, 0)
+                      - coalesce(w1_agg.avg_aas, 0), 2) end as avg_delta,
+      w1_agg.pct as pct_1,
+      w2_agg.pct as pct_2
+    from w1_agg
+    full outer join w2_agg
+      on coalesce(w1_agg.key, chr(1)) = coalesce(w2_agg.key, chr(1))
+    order by abs(coalesce(w2_agg.avg_aas, 0) - coalesce(w1_agg.avg_aas, 0)) desc
+    limit greatest(n, 0)
+  ),
+  w1_key_bucket_data as (
+    select w1_keyed.key, w1_keyed.bstart, sum(w1_keyed.cnt) as bcnt
+    from w1_keyed
+    where v_compute_extrema
+      and exists (
+        select from top_pairs as tp
+        where tp.w1_present and tp.w1_key is not distinct from w1_keyed.key
+      )
+    group by w1_keyed.key, w1_keyed.bstart
+  ),
+  w1_extrema as (
+    select
+      tp.pair_ord,
+      round(max(coalesce(bucket_data.bcnt, 0) * v_si
+                / (least(bucket_row.bstart::bigint + v_effective_bucket_secs1, v_end1)
+                   - greatest(bucket_row.bstart, v_start1))), 2) as peak_aas,
+      round(percentile_cont(0.99) within group (
+              order by coalesce(bucket_data.bcnt, 0) * v_si
+                / (least(bucket_row.bstart::bigint + v_effective_bucket_secs1, v_end1)
+                   - greatest(bucket_row.bstart, v_start1))
+            )::numeric, 2) as p99_aas
+    from top_pairs as tp
+    cross join unnest(v_covered1) as bucket_row(bstart)
+    left join w1_key_bucket_data as bucket_data
+      on bucket_data.key is not distinct from tp.w1_key
+     and bucket_data.bstart = bucket_row.bstart
+    where v_compute_extrema and tp.w1_present
+    group by tp.pair_ord
+  ),
+  w2_key_bucket_data as (
+    select w2_keyed.key, w2_keyed.bstart, sum(w2_keyed.cnt) as bcnt
+    from w2_keyed
+    where v_compute_extrema
+      and exists (
+        select from top_pairs as tp
+        where tp.w2_present and tp.w2_key is not distinct from w2_keyed.key
+      )
+    group by w2_keyed.key, w2_keyed.bstart
+  ),
+  w2_extrema as (
+    select
+      tp.pair_ord,
+      round(max(coalesce(bucket_data.bcnt, 0) * v_si
+                / (least(bucket_row.bstart::bigint + v_effective_bucket_secs2, v_end2)
+                   - greatest(bucket_row.bstart, v_start2))), 2) as peak_aas,
+      round(percentile_cont(0.99) within group (
+              order by coalesce(bucket_data.bcnt, 0) * v_si
+                / (least(bucket_row.bstart::bigint + v_effective_bucket_secs2, v_end2)
+                   - greatest(bucket_row.bstart, v_start2))
+            )::numeric, 2) as p99_aas
+    from top_pairs as tp
+    cross join unnest(v_covered2) as bucket_row(bstart)
+    left join w2_key_bucket_data as bucket_data
+      on bucket_data.key is not distinct from tp.w2_key
+     and bucket_data.bstart = bucket_row.bstart
+    where v_compute_extrema and tp.w2_present
+    group by tp.pair_ord
   )
   select
-    coalesce(window1.key, window2.key),
-    case when database is not null
-           or window1.key is null or window2.key is null
-           or window1.query_text = window2.query_text
-         then coalesce(window1.query_text, window2.query_text) end,
-    v_source1,
-    v_source2,
-    -- Each bound belongs to the whole window, not an output key.
-    (select ash.ts_to_timestamptz(v_start1)),
-    (select ash.ts_to_timestamptz(v_end1)),
-    (select ash.ts_to_timestamptz(v_start2)),
-    (select ash.ts_to_timestamptz(v_end2)),
-    v_effective_bucket_secs1 * interval '1 second',
-    v_effective_bucket_secs2 * interval '1 second',
-    window1.avg_aas, window2.avg_aas,
-    /*
-     * a key absent from a COVERED window is a true zero; an UNCOVERED window
-     * contributes NULL (no fake regression against an empty baseline).
-     */
-    case when v_cov1 and v_cov2
-         then round(coalesce(window2.avg_aas, 0)
-                    - coalesce(window1.avg_aas, 0), 2) end,
-    case when not v_extrema_mismatch then window1.peak_aas end,
-    case when not v_extrema_mismatch then window2.peak_aas end,
-    case when not v_extrema_mismatch then window1.p99_aas end,
-    case when not v_extrema_mismatch then window2.p99_aas end,
-    window1.pct, window2.pct
-  from window1
-  /*
-   * NULL-safe: raw uncaptured attribution and the broader rollup residual both
-   * keep a NULL key and must pair like any named query. (FULL JOIN cannot use
-   * IS NOT DISTINCT FROM, so NULL is folded to an out-of-band sentinel for the
-   * join only.)
-   */
-  full outer join window2
-    on coalesce(window1.key, chr(1)) = coalesce(window2.key, chr(1))
-  order by abs(coalesce(window2.avg_aas, 0)
-               - coalesce(window1.avg_aas, 0)) desc
-  limit greatest(n, 0);
+    tp.key,
+    tp.w1_present,
+    tp.w2_present,
+    tp.w1_qid,
+    tp.w1_datid,
+    tp.w2_qid,
+    tp.w2_datid,
+    tp.avg_aas_1,
+    tp.avg_aas_2,
+    tp.avg_delta,
+    w1_extrema.peak_aas,
+    w2_extrema.peak_aas,
+    w1_extrema.p99_aas,
+    w2_extrema.p99_aas,
+    tp.pct_1,
+    tp.pct_2
+  from top_pairs as tp
+  left join w1_extrema on w1_extrema.pair_ord = tp.pair_ord
+  left join w2_extrema on w2_extrema.pair_ord = tp.pair_ord
+  order by tp.pair_ord
+  loop
+    if v_pgss_schema is null then
+      query_text := null;
+      return next;
+    else
+      v_row_count := v_row_count + 1;
+      v_keys[v_row_count] := key;
+      v_w1_presents[v_row_count] := v_w1_present;
+      v_w2_presents[v_row_count] := v_w2_present;
+      v_w1_qids[v_row_count] := v_w1_qid;
+      v_w1_datids[v_row_count] := v_w1_datid;
+      v_w2_qids[v_row_count] := v_w2_qid;
+      v_w2_datids[v_row_count] := v_w2_datid;
+      v_avg_aas_1s[v_row_count] := avg_aas_1;
+      v_avg_aas_2s[v_row_count] := avg_aas_2;
+      v_avg_deltas[v_row_count] := avg_delta;
+      v_peak_aas_1s[v_row_count] := peak_aas_1;
+      v_peak_aas_2s[v_row_count] := peak_aas_2;
+      v_p99_aas_1s[v_row_count] := p99_aas_1;
+      v_p99_aas_2s[v_row_count] := p99_aas_2;
+      v_pct_1s[v_row_count] := pct_1;
+      v_pct_2s[v_row_count] := pct_2;
+      if (v_w1_qid is not null and v_w1_datid is not null)
+         or (v_w2_qid is not null and v_w2_datid is not null) then
+        v_has_lookup := true;
+      end if;
+    end if;
+  end loop;
+
+  if v_row_count > 0 then
+    if v_has_lookup then
+      /*
+       * Single catalog-qualified pg_stat_statements scan for both windows of
+       * the <= n returned keys (#115, #318), reusing ash._pgss_query_text_sql().
+       * Kept inline across top/compare/_samples to keep the pinned 49-function
+       * reader surface unchanged (devel/tests/features_privileges.sql).
+       */
+      begin
+        v_pgss_batch_sql := format(
+          'with raw_req as ('
+          '  select req.ord, req.queryid, req.dbid '
+          '  from unnest($2::bigint[], $3::oid[]) '
+          '    with ordinality as req(queryid, dbid, ord)'
+          '), '
+          'distinct_req as ('
+          '  select distinct raw_req.queryid as req_qid, raw_req.dbid as req_dbid '
+          '  from raw_req '
+          '  where raw_req.queryid is not null '
+          '    and raw_req.dbid is not null'
+          '), '
+          'pgss_slice as materialized ('
+          '  select pgss.queryid, pgss.dbid, pgss.query '
+          '  from %1$I.pg_stat_statements as pgss '
+          '  where pgss.queryid = any(array(select distinct req_qid from distinct_req)) '
+          '    and pgss.dbid = any(array(select distinct req_dbid from distinct_req))'
+          '), '
+          'resolved(queryid, dbid, query_text) as ('
+          '  %2$s'
+          ') '
+          'select array_agg(resolved.query_text order by raw_req.ord) '
+          'from raw_req '
+          'left join resolved '
+          '  on resolved.queryid = raw_req.queryid '
+          ' and resolved.dbid = raw_req.dbid',
+          v_pgss_schema,
+          replace(
+            replace(
+              regexp_replace(
+                regexp_replace(
+                  regexp_replace(
+                    ash._pgss_query_text_sql(),
+                    '^\s*select\s+',
+                    'select req.req_qid, req.req_dbid, ',
+                    'i'
+                  ),
+                  '\s+from\s+%I\.pg_stat_statements\s+',
+                  ' from distinct_req as req '
+                  'join pgss_slice '
+                  '  on pgss_slice.queryid = req.req_qid '
+                  ' and pgss_slice.dbid = req.req_dbid ',
+                  'i'
+                ),
+                '\s+having\s+',
+                ' group by req.req_qid, req.req_dbid having ',
+                'i'
+              ),
+              '$2', 'req.req_qid'
+            ),
+            '$3', 'req.req_dbid'
+          )
+        );
+        execute v_pgss_batch_sql
+          into v_query_texts
+          using 100, v_w1_qids || v_w2_qids, v_w1_datids || v_w2_datids;
+      exception when others then
+        v_query_texts := null;
+      end;
+    end if;
+
+    for v_idx in 1..v_row_count loop
+      key := v_keys[v_idx];
+      v_t1 := case when v_query_texts is not null then v_query_texts[v_idx] end;
+      v_t2 := case when v_query_texts is not null then v_query_texts[v_row_count + v_idx] end;
+      query_text := case
+        when database is not null
+          or not v_w1_presents[v_idx]
+          or not v_w2_presents[v_idx]
+          or v_t1 = v_t2
+        then coalesce(v_t1, v_t2)
+      end;
+      avg_aas_1 := v_avg_aas_1s[v_idx];
+      avg_aas_2 := v_avg_aas_2s[v_idx];
+      avg_delta := v_avg_deltas[v_idx];
+      peak_aas_1 := v_peak_aas_1s[v_idx];
+      peak_aas_2 := v_peak_aas_2s[v_idx];
+      p99_aas_1 := v_p99_aas_1s[v_idx];
+      p99_aas_2 := v_p99_aas_2s[v_idx];
+      pct_1 := v_pct_1s[v_idx];
+      pct_2 := v_pct_2s[v_idx];
+      return next;
+    end loop;
+  end if;
 end;
 $$;
 
@@ -7610,9 +8417,18 @@ declare
   v_slots smallint[];
   v_datid oid;
   v_row_datid oid;
-  v_has_pgss boolean := false;
   v_pgss_schema text;
-  v_pgss_query_sql text;
+  v_pgss_batch_sql text;
+  v_has_lookup boolean := false;
+  v_row_count integer := 0;
+  v_idx integer;
+  v_sample_times timestamptz[] := '{}';
+  v_database_names text[] := '{}';
+  v_active_backends smallint[] := '{}';
+  v_wait_events text[] := '{}';
+  v_query_ids bigint[] := '{}';
+  v_row_datids oid[] := '{}';
+  v_query_texts text[];
 begin
   -- Raw sample listing has no rollup equivalent.
   perform ash._require_raw_ring('ash.samples()');
@@ -7631,29 +8447,17 @@ begin
     if v_datid is null then return; end if;
   end if;
   /*
-   * pgss presence/readability probe, schema-qualified from the catalog (#115):
-   * an unqualified reference could resolve to a planted
-   * public.pg_stat_statements when the caller lacks USAGE on the real pgss
-   * schema (name resolution skips schemas without USAGE).
+   * Catalog-derived pgss schema (#115). Resolved once per call without a
+   * probing scan of pg_stat_statements (#318).
    */
   v_pgss_schema := ash._pgss_schema();
-  if v_pgss_schema is not null then
-    begin
-      execute format('select 1 from %I.pg_stat_statements limit 1',
-                     v_pgss_schema);
-      v_pgss_query_sql := format(ash._pgss_query_text_sql(), v_pgss_schema);
-      v_has_pgss := true;
-    exception when others then
-      v_has_pgss := false;
-    end;
-  end if;
 
   for sample_time, database_name, active_backends, wait_event, query_id, v_row_datid in
   with decoded as (
     select
       sample_row.sample_ts, sample_row.slot, sample_row.datid,
       sample_row.active_count,
-      (-sample_row.data[data_idx])::smallint as wait_id,
+      -(sample_row.data[data_idx]::bigint) as wait_id,
       sample_row.data[data_idx + 2 + backend.n] as map_id
     from ash.sample as sample_row
     cross join generate_subscripts(sample_row.data, 1) as data_idx
@@ -7701,18 +8505,99 @@ begin
   order by resolved.sample_ts desc, resolved.wait_event
   limit greatest(n, 0)
   loop
-    query_text := null;
-    if v_has_pgss and query_id is not null then
-      -- The schema came from the extension catalog before this output loop.
+    if v_pgss_schema is null then
+      query_text := null;
+      return next;
+    else
+      v_row_count := v_row_count + 1;
+      v_sample_times[v_row_count] := sample_time;
+      v_database_names[v_row_count] := database_name;
+      v_active_backends[v_row_count] := active_backends;
+      v_wait_events[v_row_count] := wait_event;
+      v_query_ids[v_row_count] := query_id;
+      v_row_datids[v_row_count] := v_row_datid;
+      if query_id is not null and v_row_datid is not null then
+        v_has_lookup := true;
+      end if;
+    end if;
+  end loop;
+
+  if v_row_count > 0 then
+    if v_has_lookup then
+      -- Single catalog-qualified pgss scan for all distinct (query_id, datid)
+      -- pairs in this result (#115, #318).
       begin
-        execute v_pgss_query_sql
-          into query_text using 80, query_id, v_row_datid;
+        v_pgss_batch_sql := format(
+          'with raw_req as ('
+          '  select req.ord, req.queryid, req.dbid '
+          '  from unnest($2::bigint[], $3::oid[]) '
+          '    with ordinality as req(queryid, dbid, ord)'
+          '), '
+          'distinct_req as ('
+          '  select distinct raw_req.queryid as req_qid, raw_req.dbid as req_dbid '
+          '  from raw_req '
+          '  where raw_req.queryid is not null '
+          '    and raw_req.dbid is not null'
+          '), '
+          'pgss_slice as materialized ('
+          '  select pgss.queryid, pgss.dbid, pgss.query '
+          '  from %1$I.pg_stat_statements as pgss '
+          '  where pgss.queryid = any(array(select distinct req_qid from distinct_req)) '
+          '    and pgss.dbid = any(array(select distinct req_dbid from distinct_req))'
+          '), '
+          'resolved(queryid, dbid, query_text) as ('
+          '  %2$s'
+          ') '
+          'select array_agg(resolved.query_text order by raw_req.ord) '
+          'from raw_req '
+          'left join resolved '
+          '  on resolved.queryid = raw_req.queryid '
+          ' and resolved.dbid = raw_req.dbid',
+          v_pgss_schema,
+          replace(
+            replace(
+              regexp_replace(
+                regexp_replace(
+                  regexp_replace(
+                    ash._pgss_query_text_sql(),
+                    '^\s*select\s+',
+                    'select req.req_qid, req.req_dbid, ',
+                    'i'
+                  ),
+                  '\s+from\s+%I\.pg_stat_statements\s+',
+                  ' from distinct_req as req '
+                  'join pgss_slice '
+                  '  on pgss_slice.queryid = req.req_qid '
+                  ' and pgss_slice.dbid = req.req_dbid ',
+                  'i'
+                ),
+                '\s+having\s+',
+                ' group by req.req_qid, req.req_dbid having ',
+                'i'
+              ),
+              '$2', 'req.req_qid'
+            ),
+            '$3', 'req.req_dbid'
+          )
+        );
+        execute v_pgss_batch_sql
+          into v_query_texts using 80, v_query_ids, v_row_datids;
       exception when others then
-        query_text := null;
+        v_query_texts := null;
       end;
     end if;
-    return next;
-  end loop;
+
+    for v_idx in 1..v_row_count loop
+      sample_time := v_sample_times[v_idx];
+      database_name := v_database_names[v_idx];
+      active_backends := v_active_backends[v_idx];
+      wait_event := v_wait_events[v_idx];
+      query_id := v_query_ids[v_idx];
+      query_text := case when v_query_texts is not null
+                         then v_query_texts[v_idx] end;
+      return next;
+    end loop;
+  end if;
 end;
 $$;
 
@@ -7807,7 +8692,7 @@ set search_path = pg_catalog, ash
 as $$
   with expanded as (
     select sample_row.slot,
-           (-sample_row.data[data_idx])::int as wait_id,
+           -(sample_row.data[data_idx]::bigint) as wait_id,
            sample_row.data[data_idx + 2 + backend.n] as map_id
     from ash.sample as sample_row
     cross join generate_subscripts(sample_row.data, 1) as data_idx
@@ -7896,7 +8781,6 @@ declare
   v_raw_min int4;
   v_result jsonb;
   v_class record;
-  v_agg jsonb := '{}'::jsonb;
   v_avg jsonb := '{}'::jsonb;
   v_worst jsonb := '{}'::jsonb;
   v_p99 jsonb := '{}'::jsonb;
@@ -7911,16 +8795,14 @@ declare
   v_tot_worst numeric := 0;
   v_tot_p99 numeric := 0;
   v_tot_p999 numeric := 0;
+  v_tot_has_activity boolean := false;
   /*
    * total-series own extreme minutes (drive total worst1m/p99/p999 and the
-   * top_queryids_*.total windows); thresholds kept unrounded for minute-set
-   * membership.
+   * top_queryids_*.total windows).
    */
   v_tworst_min int4;
   v_t99_mins int4[];
   v_t999_mins int4[];
-  v_t99_thr numeric;
-  v_t999_thr numeric;
   v_available_source text;
   v_raw_retention_start timestamptz;
 begin
@@ -8016,215 +8898,182 @@ begin
   into v_raw_min
   from raw_coverage;
 
-  -- Per-class metrics over the zero-filled per-minute AAS series.
+  -- Single scan + unnest of ash.rollup_1m for all 6 wait classes + total.
+  -- Preserves unrounded per-series percentile thresholds for minute-set
+  -- membership and independent per-class / total maxima.
   for v_class in
-    select * from (values
-      ('cpu','CPU*'), ('io','IO'), ('ipc','IPC'),
-      ('lock','Lock'), ('lwlock','LWLock'), ('buffer','Buffer')
-    ) as class_def(k, t)
+    with classes(k, t, ord) as (
+      values
+        ('cpu',    'CPU*',   1),
+        ('io',     'IO',     2),
+        ('ipc',    'IPC',    3),
+        ('lock',   'Lock',   4),
+        ('lwlock', 'LWLock', 5),
+        ('buffer', 'Buffer', 6)
+    ),
+    window_rows as materialized (
+      select rollup_min.ts, rollup_min.wait_counts
+      from ash.rollup_1m as rollup_min
+      where rollup_min.ts >= v_start_ts
+        and rollup_min.ts < v_end_ts
+    ),
+    covered as materialized (
+      select distinct window_rows.ts from window_rows
+    ),
+    per_minute_class as materialized (
+      select rollup_min.ts,
+             event_map.type as t,
+             sum(rollup_min.wait_counts[pos + 1])::numeric as cnt
+      from window_rows as rollup_min
+      cross join generate_subscripts(rollup_min.wait_counts, 1) as pos
+      join ash.wait_event_map as event_map
+        on event_map.id = rollup_min.wait_counts[pos]
+      where pos % 2 = 1
+        and event_map.type in ('CPU*', 'IO', 'IPC', 'Lock', 'LWLock', 'Buffer')
+      group by rollup_min.ts, event_map.type
+    ),
+    series_grid as materialized (
+      select classes.k, classes.t, classes.ord,
+             covered.ts,
+             coalesce(per_minute_class.cnt, 0) * v_si / 60.0 as aas
+      from classes
+      cross join covered
+      left join per_minute_class
+        on per_minute_class.ts = covered.ts
+       and per_minute_class.t = classes.t
+      union all
+      select 'total'::text as k, null::text as t, 0 as ord,
+             covered.ts,
+             coalesce(tot.cnt, 0) * v_si / 60.0 as aas
+      from covered
+      left join (
+        select ts, sum(cnt) as cnt
+        from per_minute_class
+        group by ts
+      ) as tot on tot.ts = covered.ts
+    ),
+    agg as (
+      select
+        series_grid.k,
+        series_grid.t,
+        series_grid.ord,
+        coalesce(max(series_grid.aas), 0) > 0 as has_activity,
+        round(coalesce(avg(series_grid.aas), 0), 2) as cavg,
+        round(coalesce(max(series_grid.aas), 0), 2) as cworst,
+        round(coalesce(
+          percentile_cont(0.99) within group (order by series_grid.aas), 0
+        )::numeric, 2) as cp99,
+        round(coalesce(
+          percentile_cont(0.999) within group (order by series_grid.aas), 0
+        )::numeric, 2) as cp999,
+        (percentile_cont(0.99) within group (order by series_grid.aas))::numeric
+          as cp99_thr,
+        (percentile_cont(0.999) within group (order by series_grid.aas))::numeric
+          as cp999_thr
+      from series_grid
+      group by series_grid.k, series_grid.t, series_grid.ord
+    ),
+    worst as (
+      select distinct on (series_grid.k)
+        series_grid.k,
+        series_grid.ts as worst_min
+      from series_grid
+      order by series_grid.k, series_grid.aas desc, series_grid.ts asc
+    ),
+    pct_mins as (
+      select
+        grid.k,
+        coalesce(
+          array_agg(grid.ts) filter (where grid.aas >= a.cp99_thr and grid.aas > 0),
+          array[]::int4[]
+        ) as p99_mins,
+        coalesce(
+          array_agg(grid.ts) filter (where grid.aas >= a.cp999_thr and grid.aas > 0),
+          array[]::int4[]
+        ) as p999_mins
+      from series_grid as grid
+      join agg as a on a.k = grid.k
+      group by grid.k
+    )
+    select
+      a.k,
+      a.t,
+      a.has_activity,
+      a.cavg,
+      a.cworst,
+      a.cp99,
+      a.cp999,
+      w.worst_min,
+      pm.p99_mins,
+      pm.p999_mins
+    from agg as a
+    join worst as w on w.k = a.k
+    join pct_mins as pm on pm.k = a.k
+    order by a.ord
   loop
     declare
-      v_cavg numeric; v_cworst numeric; v_cp99 numeric; v_cp999 numeric;
-      /*
-       * unrounded per-class thresholds for the percentile-minute-set
-       * membership below (mirrors v_t99_thr/v_t999_thr on the total series):
-       * filtering on the ROUNDED display value can round UP above the true
-       * class max and match no minute at all, wiping out top_events_p99/p999
-       * and top_queryids_p99/p999 for low-AAS classes.
-       */
-      v_cp99_thr numeric; v_cp999_thr numeric;
-      v_worst_min int4;
-      v_p99_mins int4[];
-      v_p999_mins int4[];
+      v_p99_mins int4[] := v_class.p99_mins;
+      v_p999_mins int4[] := v_class.p999_mins;
     begin
-      with covered as (
-        select distinct ts from ash.rollup_1m
-        where ts >= v_start_ts and ts < v_end_ts
-      ),
-      per_minute_class as (
-        select rollup_min.ts,
-               sum(rollup_min.wait_counts[pos + 1])::numeric as cnt
-        from ash.rollup_1m as rollup_min
-        cross join generate_subscripts(rollup_min.wait_counts, 1) as pos
-        join ash.wait_event_map as event_map
-          on event_map.id = rollup_min.wait_counts[pos]
-        where pos % 2 = 1 and rollup_min.ts >= v_start_ts
-          and rollup_min.ts < v_end_ts
-          and event_map.type = v_class.t
-        group by rollup_min.ts
-      ),
-      grid as (
-        select covered.ts,
-               coalesce(per_minute_class.cnt, 0) * v_si / 60.0 as aas
-        from covered
-        left join per_minute_class on per_minute_class.ts = covered.ts
-      ),
-      agg as (
-        select
-          avg(aas) as cavg, max(aas) as cworst,
-          percentile_cont(0.99) within group (order by aas) as cp99,
-          percentile_cont(0.999) within group (order by aas) as cp999
-        from grid
-      )
-      select round(cavg, 2), round(cworst, 2),
-             round(cp99::numeric, 2), round(cp999::numeric, 2),
-             cp99::numeric, cp999::numeric
-      into v_cavg, v_cworst, v_cp99, v_cp999, v_cp99_thr, v_cp999_thr
-      from agg;
-
-      -- worst minute and percentile-minute sets for top_events / top_queryids.
-      select ts into v_worst_min from (
-        select covered.ts, coalesce(class_counts.cnt, 0) as cnt
-        from (select distinct ts from ash.rollup_1m
-              where ts >= v_start_ts and ts < v_end_ts) as covered
-        left join (
-          select rollup_min.ts,
-                 sum(rollup_min.wait_counts[pos + 1])::numeric as cnt
-          from ash.rollup_1m as rollup_min
-          cross join generate_subscripts(rollup_min.wait_counts, 1) as pos
-          join ash.wait_event_map as event_map
-            on event_map.id = rollup_min.wait_counts[pos]
-          where pos % 2 = 1 and rollup_min.ts >= v_start_ts
-            and rollup_min.ts < v_end_ts and event_map.type = v_class.t
-          group by rollup_min.ts
-        ) as class_counts on class_counts.ts = covered.ts
-        order by cnt desc, covered.ts
-        limit 1
-      ) as worst_candidate;
-
-      -- membership on the UNROUNDED thresholds (v_cp99/v_cp999 are display).
-      select coalesce(
-               array_agg(ts) filter (where aas >= v_cp99_thr and aas > 0),
-               array[]::int4[]),
-             coalesce(
-               array_agg(ts) filter (where aas >= v_cp999_thr and aas > 0),
-               array[]::int4[])
-      into v_p99_mins, v_p999_mins
-      from (
-        select covered.ts,
-               coalesce(class_counts.cnt, 0) * v_si / 60.0 as aas
-        from (select distinct ts from ash.rollup_1m
-              where ts >= v_start_ts and ts < v_end_ts) as covered
-        left join (
-          select rollup_min.ts,
-                 sum(rollup_min.wait_counts[pos + 1])::numeric as cnt
-          from ash.rollup_1m as rollup_min
-          cross join generate_subscripts(rollup_min.wait_counts, 1) as pos
-          join ash.wait_event_map as event_map
-            on event_map.id = rollup_min.wait_counts[pos]
-          where pos % 2 = 1 and rollup_min.ts >= v_start_ts
-            and rollup_min.ts < v_end_ts and event_map.type = v_class.t
-          group by rollup_min.ts
-        ) as class_counts on class_counts.ts = covered.ts
-      ) as minute_grid;
-
-      v_avg := v_avg || jsonb_build_object(v_class.k, v_cavg);
-      v_worst := v_worst || jsonb_build_object(v_class.k, v_cworst);
-      v_p99 := v_p99 || jsonb_build_object(v_class.k, v_cp99);
-      v_p999 := v_p999 || jsonb_build_object(v_class.k, v_cp999);
-      /*
-       * top_events (rollup) and top_queryids (raw) for the five non-cpu
-       * classes; top_queryids 'total' is handled once, outside this loop.
-       */
-      if v_class.k <> 'cpu' then
-        v_te_w := v_te_w || jsonb_build_object(v_class.k,
-          to_jsonb(ash._hr_top_events(v_class.t, array[v_worst_min], n, v_si)));
-        v_te_9 := v_te_9 || jsonb_build_object(v_class.k,
-          to_jsonb(ash._hr_top_events(v_class.t, v_p99_mins, n, v_si)));
-        v_te_99 := v_te_99 || jsonb_build_object(v_class.k,
-          to_jsonb(ash._hr_top_events(v_class.t, v_p999_mins, n, v_si)));
+      if v_class.k = 'total' then
+        v_tot_has_activity := v_class.has_activity;
+        v_tot_avg := v_class.cavg;
+        v_tot_worst := v_class.cworst;
+        v_tot_p99 := v_class.cp99;
+        v_tot_p999 := v_class.cp999;
+        v_tworst_min := v_class.worst_min;
+        v_t99_mins := v_p99_mins;
+        v_t999_mins := v_p999_mins;
+      else
+        v_avg := v_avg || jsonb_build_object(v_class.k, v_class.cavg);
+        v_worst := v_worst || jsonb_build_object(v_class.k, v_class.cworst);
+        v_p99 := v_p99 || jsonb_build_object(v_class.k, v_class.cp99);
+        v_p999 := v_p999 || jsonb_build_object(v_class.k, v_class.cp999);
         /*
-         * attribution per extreme minute: a key appears when raw samples
-         * still cover its minute(s); percentile sets attribute over the
-         * raw-covered subset (a partially-covered set is better than none —
-         * the coverage metadata lets a consumer detect the reduced
-         * attribution window).
+         * top_events (rollup) and top_queryids (raw) for the five non-cpu
+         * classes; top_queryids 'total' is handled once, outside this loop.
          */
-        if v_raw_min is not null and v_worst_min >= v_raw_min then
-          v_tq_w := v_tq_w || jsonb_build_object(v_class.k,
-            to_jsonb(
-              ash._hr_top_queryids(v_class.t, array[v_worst_min], n, v_si)));
-        end if;
-        if v_raw_min is not null then
-          v_p99_mins := array(
-            select m from unnest(v_p99_mins) as m where m >= v_raw_min);
-          v_p999_mins := array(
-            select m from unnest(v_p999_mins) as m where m >= v_raw_min);
-          if cardinality(v_p99_mins) > 0 then
-            v_tq_9 := v_tq_9 || jsonb_build_object(v_class.k,
-              to_jsonb(ash._hr_top_queryids(v_class.t, v_p99_mins, n, v_si)));
+        if v_class.k <> 'cpu' then
+          v_te_w := v_te_w || jsonb_build_object(v_class.k,
+            case when not v_class.has_activity then '[]'::jsonb
+                 else to_jsonb(ash._hr_top_events(v_class.t, array[v_class.worst_min], n, v_si)) end);
+          v_te_9 := v_te_9 || jsonb_build_object(v_class.k,
+            case when cardinality(v_p99_mins) = 0 then '[]'::jsonb
+                 else to_jsonb(ash._hr_top_events(v_class.t, v_p99_mins, n, v_si)) end);
+          v_te_99 := v_te_99 || jsonb_build_object(v_class.k,
+            case when cardinality(v_p999_mins) = 0 then '[]'::jsonb
+                 else to_jsonb(ash._hr_top_events(v_class.t, v_p999_mins, n, v_si)) end);
+          /*
+           * attribution per extreme minute: a key appears when raw samples
+           * still cover its minute(s); percentile sets attribute over the
+           * raw-covered subset (a partially-covered set is better than none —
+           * the coverage metadata lets a consumer detect the reduced
+           * attribution window).
+           */
+          if v_raw_min is not null and v_class.worst_min >= v_raw_min then
+            v_tq_w := v_tq_w || jsonb_build_object(v_class.k,
+              case when not v_class.has_activity then '[]'::jsonb
+                   else to_jsonb(
+                     ash._hr_top_queryids(v_class.t, array[v_class.worst_min], n, v_si)) end);
           end if;
-          if cardinality(v_p999_mins) > 0 then
-            v_tq_99 := v_tq_99 || jsonb_build_object(v_class.k,
-              to_jsonb(ash._hr_top_queryids(v_class.t, v_p999_mins, n, v_si)));
+          if v_raw_min is not null then
+            v_p99_mins := array(
+              select m from unnest(v_p99_mins) as m where m >= v_raw_min);
+            v_p999_mins := array(
+              select m from unnest(v_p999_mins) as m where m >= v_raw_min);
+            if cardinality(v_p99_mins) > 0 then
+              v_tq_9 := v_tq_9 || jsonb_build_object(v_class.k,
+                to_jsonb(ash._hr_top_queryids(v_class.t, v_p99_mins, n, v_si)));
+            end if;
+            if cardinality(v_p999_mins) > 0 then
+              v_tq_99 := v_tq_99 || jsonb_build_object(v_class.k,
+                to_jsonb(ash._hr_top_queryids(v_class.t, v_p999_mins, n, v_si)));
+            end if;
           end if;
         end if;
       end if;
     end;
   end loop;
-
-  /*
-   * Total statistics come from the summed per-minute series (matching the
-   * platform ingestion recipe and top_queryids_*.total). Statement 1: average,
-   * own extremes, unrounded thresholds, and worst minute.
-   */
-  with grid as (
-    select covered.ts, coalesce(total_counts.cnt, 0) * v_si / 60.0 as aas
-    from (select distinct ts from ash.rollup_1m
-          where ts >= v_start_ts and ts < v_end_ts) as covered
-    left join (
-      select rollup_min.ts,
-             sum(rollup_min.wait_counts[pos + 1])::numeric as cnt
-      from ash.rollup_1m as rollup_min
-      cross join generate_subscripts(rollup_min.wait_counts, 1) as pos
-      join ash.wait_event_map as event_map
-        on event_map.id = rollup_min.wait_counts[pos]
-      where pos % 2 = 1 and rollup_min.ts >= v_start_ts
-        and rollup_min.ts < v_end_ts
-        and event_map.type in ('CPU*', 'IO', 'IPC', 'Lock', 'LWLock', 'Buffer')
-      group by rollup_min.ts
-    ) as total_counts on total_counts.ts = covered.ts
-  )
-  select
-    round(coalesce(avg(aas), 0), 2),
-    round(coalesce(max(aas), 0), 2),
-    round(coalesce(
-      percentile_cont(0.99) within group (order by aas), 0)::numeric, 2),
-    round(coalesce(
-      percentile_cont(0.999) within group (order by aas), 0)::numeric, 2),
-    percentile_cont(0.99) within group (order by aas),
-    percentile_cont(0.999) within group (order by aas),
-    (select ts from grid order by aas desc, ts limit 1)
-  into v_tot_avg, v_tot_worst, v_tot_p99, v_tot_p999,
-       v_t99_thr, v_t999_thr, v_tworst_min
-  from grid;
-
-  -- Statement 2: the p99/p999 minute sets (>= the unrounded thresholds).
-  select
-    coalesce(
-      array_agg(ts) filter (where aas >= v_t99_thr and aas > 0),
-      array[]::int4[]),
-    coalesce(
-      array_agg(ts) filter (where aas >= v_t999_thr and aas > 0),
-      array[]::int4[])
-  into v_t99_mins, v_t999_mins
-  from (
-    select covered.ts, coalesce(total_counts.cnt, 0) * v_si / 60.0 as aas
-    from (select distinct ts from ash.rollup_1m
-          where ts >= v_start_ts and ts < v_end_ts) as covered
-    left join (
-      select rollup_min.ts,
-             sum(rollup_min.wait_counts[pos + 1])::numeric as cnt
-      from ash.rollup_1m as rollup_min
-      cross join generate_subscripts(rollup_min.wait_counts, 1) as pos
-      join ash.wait_event_map as event_map
-        on event_map.id = rollup_min.wait_counts[pos]
-      where pos % 2 = 1 and rollup_min.ts >= v_start_ts
-        and rollup_min.ts < v_end_ts
-        and event_map.type in ('CPU*', 'IO', 'IPC', 'Lock', 'LWLock', 'Buffer')
-      group by rollup_min.ts
-    ) as total_counts on total_counts.ts = covered.ts
-  ) as minute_grid;
 
   v_avg := jsonb_build_object('total', round(v_tot_avg, 2)) || v_avg;
   v_worst := jsonb_build_object('total', v_tot_worst) || v_worst;
@@ -8250,7 +9099,8 @@ begin
   if v_raw_min is not null then
     if v_tworst_min >= v_raw_min then
       v_tq_w := v_tq_w || jsonb_build_object('total',
-        to_jsonb(ash._hr_top_queryids(null, array[v_tworst_min], n, v_si)));
+        case when not v_tot_has_activity then '[]'::jsonb
+             else to_jsonb(ash._hr_top_queryids(null, array[v_tworst_min], n, v_si)) end);
     end if;
     v_t99_mins := array(select m from unnest(v_t99_mins) m where m >= v_raw_min);
     v_t999_mins := array(select m from unnest(v_t999_mins) m where m >= v_raw_min);
@@ -8359,6 +9209,7 @@ declare
   v_max numeric;
   v_legend text;
   v_legend_len int;
+  v_legend_emitted boolean := false;
   v_rec record;
   v_bar text;
   v_val numeric;
@@ -8440,87 +9291,60 @@ begin
   end if;
 
   /*
+   * Single _grain_by() scan drives legend selection, chart scaling, and
+   * per-bucket bar rendering together.
    * Legend/series events: the window-wide top-n PLUS any event that is
    * top-1 in at least one bucket. A spike event dominant in a single bucket —
    * the very bucket under investigation — would otherwise never make the
    * window-wide top-3 and disappear into Other, hiding the culprit.
-   */
-  with bucket_events as (
-    select (grain_by_row.ts / v_bucket_secs) * v_bucket_secs as bstart,
-           grain_by_row.key as ev, sum(grain_by_row.cnt) as cnt
-    from ash._grain_by(v_start_ts, v_end_ts, v_source, 'wait_event')
-           as grain_by_row
-    group by 1, grain_by_row.key
-  ),
-  totals as (
-    select ev, sum(cnt) as tot from bucket_events group by ev
-  ),
-  wtop as (
-    select ev from totals order by tot desc limit greatest(n, 0)
-  ),
-  btop as (
-    select distinct on (bstart) ev from bucket_events
-    order by bstart, cnt desc, ev
-  )
-  select array_agg(totals.ev order by totals.tot desc)
-  into v_top_events
-  from totals
-  where totals.ev in (select ev from wtop union select ev from btop);
-
-  if v_top_events is null then
-    return;
-  end if;
-
-  /*
    * Calendar-aligned buckets (floored to bucket relative to ash.epoch(),
    * midnight UTC), matching timeline(); edge buckets divide by their
    * in-window coverage.
    */
-  select max(tot) into v_max from (
-    select (grain_by_row.ts / v_bucket_secs) * v_bucket_secs as bstart,
-           sum(grain_by_row.cnt) * v_si
-           / (least(
-                (grain_by_row.ts / v_bucket_secs) * v_bucket_secs
-                  + v_bucket_secs::bigint, v_end_ts)
-              - greatest(
-                (grain_by_row.ts / v_bucket_secs) * v_bucket_secs,
-                v_start_ts)) as tot
-    from ash._grain_by(v_start_ts, v_end_ts, v_source, 'wait_event')
-           as grain_by_row
-    group by 1
-  ) as bucketed;
-  if v_max is null or v_max = 0 then
-    return;
-  end if;
-
-  v_event_colors := array[]::text[];
-  for v_i in 1 .. array_length(v_top_events, 1) loop
-    v_event_colors := v_event_colors || case when not v_color then ''
-      else ash._wait_color(v_top_events[v_i], true) end;
-  end loop;
-
-  v_legend := '';
-  for v_i in 1 .. array_length(v_top_events, 1) loop
-    v_ch := coalesce(
-      v_event_chars[v_i],
-      v_event_chars[array_length(v_event_chars, 1)]);
-    if v_i > 1 then v_legend := v_legend || '  '; end if;
-    v_legend := v_legend || v_event_colors[v_i] || v_ch || v_reset
-      || ' ' || v_top_events[v_i];
-  end loop;
-  v_legend := v_legend || '  ' || v_other_color || v_other_char || v_reset
-    || ' Other';
-  v_legend_len := length(v_legend);
-  bucket_start := null; aas := null; detail := null; chart := v_legend;
-  return next;
-
   for v_rec in
-    with buckets as (
+    with bucket_events as materialized (
+      select (grain_by_row.ts / v_bucket_secs) * v_bucket_secs as bstart,
+             grain_by_row.key as ev, sum(grain_by_row.cnt) as cnt
+      from ash._grain_by(v_start_ts, v_end_ts, v_source, 'wait_event')
+             as grain_by_row
+      group by 1, grain_by_row.key
+    ),
+    totals as (
+      select ev, sum(cnt) as tot from bucket_events group by ev
+    ),
+    wtop as (
+      select ev from totals order by tot desc limit greatest(n, 0)
+    ),
+    btop as (
+      select distinct on (bstart) ev from bucket_events
+      order by bstart, cnt desc, ev
+    ),
+    series as materialized (
+      select array_agg(totals.ev order by totals.tot desc) as top_events
+      from totals
+      where totals.ev in (select ev from wtop union select ev from btop)
+    ),
+    scale as materialized (
+      select max(tot) as max_aas from (
+        select bstart,
+               sum(cnt) * v_si
+               / (least(bstart::bigint + v_bucket_secs, v_end_ts)
+                  - greatest(bstart, v_start_ts)) as tot
+        from bucket_events
+        group by bstart
+      ) as bucketed
+    ),
+    buckets as (
       select bucket_series.ts::int4 as bstart
-      from generate_series(
+      from series
+      cross join scale
+      cross join lateral generate_series(
         ((v_start_ts / v_bucket_secs) * v_bucket_secs)::bigint,
         (v_end_ts - 1)::bigint, v_bucket_secs
       ) as bucket_series(ts)
+      where series.top_events is not null
+        and scale.max_aas is not null
+        and scale.max_aas > 0
     ),
     per_bucket as (
       select buckets.bstart,
@@ -8534,18 +9358,45 @@ begin
                filter (where bucket_events.ev is not null),
                '{}'::jsonb) as events
       from buckets
-      left join (
-        select (grain_by_row.ts / v_bucket_secs) * v_bucket_secs as bstart,
-               grain_by_row.key as ev, sum(grain_by_row.cnt) as cnt
-        from ash._grain_by(v_start_ts, v_end_ts, v_source, 'wait_event')
-               as grain_by_row
-        group by 1, grain_by_row.key
-      ) as bucket_events on bucket_events.bstart = buckets.bstart
+      left join bucket_events on bucket_events.bstart = buckets.bstart
       group by buckets.bstart
     )
-    select ash.ts_to_timestamptz(bstart) as ts, total, events
-    from per_bucket order by bstart
+    select
+      series.top_events,
+      scale.max_aas,
+      ash.ts_to_timestamptz(per_bucket.bstart) as ts,
+      per_bucket.total,
+      per_bucket.events
+    from per_bucket
+    cross join series
+    cross join scale
+    order by per_bucket.bstart
   loop
+    if not v_legend_emitted then
+      v_top_events := v_rec.top_events;
+      v_max := v_rec.max_aas;
+      v_event_colors := array[]::text[];
+      for v_i in 1 .. array_length(v_top_events, 1) loop
+        v_event_colors := v_event_colors || case when not v_color then ''
+          else ash._wait_color(v_top_events[v_i], true) end;
+      end loop;
+
+      v_legend := '';
+      for v_i in 1 .. array_length(v_top_events, 1) loop
+        v_ch := coalesce(
+          v_event_chars[v_i],
+          v_event_chars[array_length(v_event_chars, 1)]);
+        if v_i > 1 then v_legend := v_legend || '  '; end if;
+        v_legend := v_legend || v_event_colors[v_i] || v_ch || v_reset
+          || ' ' || v_top_events[v_i];
+      end loop;
+      v_legend := v_legend || '  ' || v_other_color || v_other_char || v_reset
+        || ' Other';
+      v_legend_len := length(v_legend);
+      bucket_start := null; aas := null; detail := null; chart := v_legend;
+      return next;
+      v_legend_emitted := true;
+    end if;
     v_bar := '';
     v_legend := '';
     for v_i in 1 .. array_length(v_top_events, 1) loop
@@ -8611,6 +9462,10 @@ declare
   v_drill_period_start timestamptz;
   v_drill_period_end timestamptz;
   v_drill_effective_bucket interval;
+  v_wait_count int := 0;
+  v_wait_keys text[] := '{}';
+  v_wait_avg_aas numeric[] := '{}';
+  v_wait_pcts numeric[] := '{}';
 begin
   if v_from > v_to then
     raise exception
@@ -8625,21 +9480,32 @@ begin
 
   /*
    * The headline can use rollup_1h minute_counts while the embedded
-   * wait/query drills necessarily use hourly arrays. Capture that shared
-   * dimensional plan so a widened drill is never presented under the
-   * headline's narrower bounds.
+   * wait/query drills necessarily use hourly arrays. Run the top-3 wait_event
+   * drill once and capture both the shared dimensional plan and the top-3
+   * wait rows so the window is not scanned twice.
    */
-  select
-    top_row.source,
-    top_row.period_start,
-    top_row.period_end,
-    top_row.effective_bucket
-  into
-    v_drill_source,
-    v_drill_period_start,
-    v_drill_period_end,
-    v_drill_effective_bucket
-  from ash.top('wait_event', v_from, v_to, n => 1) as top_row;
+  for v_rec in
+    select
+      top_row.source,
+      top_row.period_start,
+      top_row.period_end,
+      top_row.effective_bucket,
+      top_row.key,
+      top_row.avg_aas,
+      top_row.pct
+    from ash.top('wait_event', v_from, v_to, n => 3) as top_row
+  loop
+    v_wait_count := v_wait_count + 1;
+    if v_wait_count = 1 then
+      v_drill_source := v_rec.source;
+      v_drill_period_start := v_rec.period_start;
+      v_drill_period_end := v_rec.period_end;
+      v_drill_effective_bucket := v_rec.effective_bucket;
+    end if;
+    v_wait_keys[v_wait_count] := v_rec.key;
+    v_wait_avg_aas[v_wait_count] := v_rec.avg_aas;
+    v_wait_pcts[v_wait_count] := v_rec.pct;
+  end loop;
 
   return query select 'period_start'::text, v_aas.period_start::text;
   return query select 'period_end'::text, v_aas.period_end::text;
@@ -8660,15 +9526,10 @@ begin
   select 'databases_active'::text,
     count(*)::text from ash.top('database', v_from, v_to, n => 2147483647);
 
-  v_rank := 0;
-  for v_rec in
-    select top_row.key, top_row.avg_aas, top_row.pct
-    from ash.top('wait_event', v_from, v_to, n => 3) as top_row
-  loop
-    v_rank := v_rank + 1;
+  for v_rank in 1..v_wait_count loop
     return query select 'top_wait_' || v_rank,
-      v_rec.key || ' (avg_aas ' || v_rec.avg_aas
-      || ', ' || v_rec.pct || '%)';
+      v_wait_keys[v_rank] || ' (avg_aas ' || v_wait_avg_aas[v_rank]
+      || ', ' || v_wait_pcts[v_rank] || '%)';
   end loop;
 
   v_rank := 0;
@@ -8828,8 +9689,8 @@ begin
    * cannot protect a reader without USAGE on the pgss schema. The primary
    * defense is that every pgss data access is schema-qualified via the
    * catalog-derived ash._pgss_schema() (see ash._pgss_query_text and the
-   * probes in ash.top / ash._samples); the rewrite here still helps any
-   * caller-side unqualified references and USAGE-granted paths.
+   * batched lookups in ash.top / ash.compare / ash._samples); the rewrite here
+   * still helps any caller-side unqualified references and USAGE-granted paths.
    */
   if v_pgss_schema is null
      or v_pgss_schema in ('pg_catalog', 'ash', 'public') then
@@ -9382,7 +10243,7 @@ begin
     select func_acl.grantee, bool_or(func_acl.grantable) as grantable
     from pg_temp._ash_install_func_acl as func_acl
     join pg_catalog.pg_roles as role_row on role_row.rolname = func_acl.grantee
-    where func_acl.proname in ('top', '_samples', '_pgss_query_text')
+    where func_acl.proname in ('top', 'compare', '_samples', '_pgss_query_text')
     group by func_acl.grantee
   loop
     execute format('grant execute on function ash._pgss_query_text_sql() to %I%s',

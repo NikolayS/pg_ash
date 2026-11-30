@@ -1,17 +1,17 @@
-# pg_ash 2.0 rc 2 release notes
+# pg_ash 2.0 rc 3 release notes
 
-This release candidate stamps the tested 2.0 installer as `2.0-rc2` and adds
-full PostgreSQL 19 GA support. Fresh installs use `\i sql/ash-install.sql`;
-upgrades from 1.5 or any earlier 2.0 prerelease (`2.0-alpha1` through
-`2.0-rc1`) use `\i sql/migrations/ash-1.5-to-2.0.sql` after applying any
-missing 1.x migrations. The same migration is safe to reapply to `2.0-rc2`.
-Root-level `sql/ash-X.Y-to-A.B.sql` wrappers remain for compatibility.
+This release candidate stamps the tested 2.0 installer as `2.0-rc3`. Fresh
+installs use `\i sql/ash-install.sql`; upgrades from 1.5 or any earlier 2.0
+prerelease (`2.0-alpha1` through `2.0-rc2`) use `\i sql/migrations/ash-1.5-to-2.0.sql`
+after applying any missing 1.x migrations. The same migration is safe to reapply
+to `2.0-rc3`. Root-level `sql/ash-X.Y-to-A.B.sql` wrappers remain for
+compatibility.
 
 The 2.0 line introduces a breaking reader API and removes parameter-name
 prefixes. It also adds cadence safeguards, optional unlogged raw partitions,
-primary-only replica guards, `CALL`-able maintenance procedures, and explicit
-lifecycle ownership behavior as described below. The 1.x reader surface has
-been replaced by the AAS-oriented 2.0 API:
+primary-only replica guards, `CALL`-able maintenance procedures, full PostgreSQL
+14–19 GA support, and explicit lifecycle ownership behavior as described below.
+The 1.x reader surface has been replaced by the AAS-oriented 2.0 API:
 
 | 1.x | 2.0 |
 |---|---|
@@ -24,7 +24,51 @@ been replaced by the AAS-oriented 2.0 API:
 | `event_queries(e)` | `top('query_id', wait_event => e)` |
 | `samples_by_database` | `top('database')` |
 
-## PostgreSQL 19 GA support
+## Changes since 2.0 rc 2
+
+All SQL fixes below landed in [PR #319](https://github.com/NikolayS/pg_ash/pull/319).
+
+### Sampler snapshot consistency and batched query-text lookups
+
+- **Single fresh `pg_stat_activity` snapshot in `ash.take_sample()`.** The
+  sampler now calls `pg_stat_clear_snapshot()` after acquiring the sampler
+  advisory lock and reads `pg_stat_activity` once per tick into a single
+  materialized CTE. Backends captured in the sample row, `wait_event_map`
+  registration, `query_map` registration, and optional debug logging all come
+  from the same snapshot, preventing cross-read mismatches and stale outer
+  transaction snapshots. (issue #317)
+- **Batched `pg_stat_statements` lookups in readers.** `ash.top()`,
+  `ash._samples()`, and `ash.compare()` now resolve query text through a
+  single batched `ash._pgss_query_text_sql()` call over all distinct
+  `(datid, query_id)` keys instead of executing a dynamic query per row.
+  Database-scoped attribution, restricted-role visibility, and NULL fallback
+  on cross-database ambiguity stay unchanged. (issue #318)
+
+### Reader, rollup, decoder, and portability fixes
+
+- **Removed redundant scans across readers, status, and decoder.**
+  `ash._grain_counts()`, `ash._grain_by()`, `ash.report()`, `ash.chart()`,
+  `ash.summary()`, `ash.aas()`, `ash.status()`, `ash.decode_sample()`,
+  `ash.top()`, and `ash.compare()` now avoid duplicate scans, repeated
+  `pg_stat_activity` or ring-slot lookups, and unnecessary standby work when
+  the raw ring is unlogged (`sample_unlogged = true`).
+- **UTC alignment in rollups and periods.** `ash.rollup_minute()`,
+  `ash.rollup_hour()`, and `ash.periods()` now truncate timestamps in UTC
+  (`date_trunc(..., timezone('UTC', ...))`) so non-UTC and fractional-hour
+  session time zones never shift rollup or horizon boundaries.
+- **Boundary and encoding hardening.** `ash._bar()` is now safe on `SQL_ASCII`
+  databases, `ash.rollup_minute()` guards against `INT4_MIN` overflow, and
+  `rollup_1h` minute-array indexing guards against `int4` horizon overflows.
+  `ash.decode_sample()` preserves the position-specific warning on NULL packed
+  array elements (issue #143).
+- **Least-privilege partial grant restore.** Upgrading or re-applying the
+  installer now restores `EXECUTE` on `ash._pgss_query_text_sql()` for roles
+  holding partial manual grants that include `ash.compare()`.
+- **Pinned demo renderer dependencies.** `.github/workflows/demo.yml` now pins
+  `fonttools==4.68.0` and `brotli==1.2.1` so CI SVG rendering stays
+  reproducible across runner updates.
+
+## PostgreSQL 19 GA support (included in 2.0 rc 2)
 
 - **Full PostgreSQL 14–19 GA test matrix.** CI and the local Docker release
   gate now run against official PostgreSQL 14, 15, 16, 17, 18, and 19 GA images
