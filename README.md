@@ -140,15 +140,15 @@ The manual demo sampler is not a production scheduler.
 
 For continuous collection on your own database:
 
-This checkout contains the `2.0-rc2` release-candidate payload.
+This checkout contains the `2.0-rc3` release-candidate payload.
 For the latest stable release, check out `v1.5` instead.
 Use the instructions and SQL from the same checkout.
 Postgres 14 through 19 is supported.
 
-After `v2.0-rc2` is published, clone its immutable release tag:
+After `v2.0-rc3` is published, clone its immutable release tag:
 
 ```bash
-git clone --branch v2.0-rc2 https://github.com/NikolayS/pg_ash.git
+git clone --branch v2.0-rc3 https://github.com/NikolayS/pg_ash.git
 cd pg_ash
 ```
 
@@ -330,6 +330,7 @@ pg_ash is part of SAMO: self-driving Postgres.
 
 <a id="upgrade-to-20-rc-1"></a>
 <a id="upgrade-to-20-rc-2"></a>
+<a id="upgrade-to-20-rc-3"></a>
 <a id="rc-upgrade-safety"></a>
 
 ## Upgrading an existing installation
@@ -337,4 +338,4 @@ pg_ash is part of SAMO: self-driving Postgres.
 Test on a disposable instance first.
 Keep a verified backup; SQL downgrades are not supported.
 Do not use `ash.uninstall()` as rollback: it deletes collected data.
-Follow the [upgrade procedure](docs/REFERENCE.md#upgrade-to-20-rc-2).
+Follow the [upgrade procedure](docs/REFERENCE.md#upgrade-to-20-rc-3).

@@ -1,8 +1,8 @@
 /*
- * pg_ash: upgrade from 1.5 or any earlier 2.0 prerelease to 2.0 rc 2
+ * pg_ash: upgrade from 1.5 or any earlier 2.0 prerelease to 2.0 rc 3
  *
  * 2.0 is a breaking release: the reader API is redesigned (issue #113,
- * blueprints/AAS_API.md). This upgrade wrapper replays the 2.0 rc 2
+ * blueprints/AAS_API.md). This upgrade wrapper replays the 2.0 rc 3
  * installer, which:
  *   * snapshots existing reader-role EXECUTE grants, then drops every removed
  *     v1.x reader and draft aas_* function (all overloads / _at twins), the
@@ -22,7 +22,7 @@
  *   * grants the default reader bundle to pg_monitor (best-effort, new in
  *     2.0 — see the block at the end of the installer; opt out afterwards
  *     with `select ash.revoke_reader('pg_monitor')`), and
- *   * stamps ash.config.version = '2.0-rc2' (and the column default), and
+ *   * stamps ash.config.version = '2.0-rc3' (and the column default), and
  *   * normalizes ash.config's physical column order to match a fresh 2.0
  *     install while preserving its singleton row and catalog properties.
  *
@@ -31,7 +31,7 @@
  * allows PostgreSQL's server-owned pg_attver column metadata while still
  * rejecting custom column storage options.
  * This cumulative migration and its relative installer include are promoted
- * together for the 2.0 rc 2 release candidate.
+ * together for the 2.0 rc 3 release candidate.
  * Re-apply-safe: the installer is idempotent (CREATE OR REPLACE / IF NOT
  * EXISTS plus the deterministic drop block), and the config normalization
  * exits without replacing the table once the canonical order is present.
