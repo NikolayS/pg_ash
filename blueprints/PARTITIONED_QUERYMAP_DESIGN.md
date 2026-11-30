@@ -1,5 +1,7 @@
 # Partitioned query_map design
 
+> **Historical design note (v1.0/v1.4 era).** This note records the design rationale for per-partition `query_map` tables. In shipped versions, `rollup_min_backend_seconds` compares raw sampled appearances per minute (`count(*)`), not query execution duration; one appearance equals one backend-second only at the default 1-second interval. See [docs/REFERENCE.md](../docs/REFERENCE.md) for current 2.0 behavior.
+
 ## Problem
 
 The current `query_map` is a single table with DELETE-based GC. This creates dead tuples — the only source of bloat in pg_ash. On PG14-15, volatile SQL comments can flood query_map with unique query_ids, hitting the 50k hard cap.

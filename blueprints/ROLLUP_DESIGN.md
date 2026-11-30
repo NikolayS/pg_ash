@@ -1,5 +1,7 @@
 # Rollup design for long-term storage
 
+> **Historical design note (v1.4 era).** This blueprint reflects the original 1.4 rollup proposal. Shipped 2.0 replaced the 1.x reader functions below (`minute_waits`, `hourly_queries`, `daily_peak_backends`) with the AAS reader surface (`periods`, `aas`, `timeline`, `top`, `compare`, `samples`, `report`, `chart`, `summary`) documented in [docs/REFERENCE.md](../docs/REFERENCE.md). Latency and storage figures here are early estimates, not portable 2.0 guarantees.
+
 ## Problem
 
 Raw samples at 1s intervals: ~30 MiB/day. With 3-partition rotation (1-day default retention), we lose all history beyond ~2 days. For trend analysis ("is the system getting slower this month?"), we need aggregated long-term storage.
@@ -27,7 +29,7 @@ Two rollup levels, aggregated per database:
 
 Same schema as `rollup_1m`, aggregated from minute rollups.
 
-**Retention**: 5 years (43,800 rows/db/year at 1-hour resolution).
+**Retention**: 5 years (8,760 rows/db/year at 1-hour resolution, or ~43,800 rows over 5 years).
 
 ### Index and retention strategy
 

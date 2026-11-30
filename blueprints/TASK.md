@@ -1,5 +1,7 @@
 # Task: Implement pg_ash Steps 3-7 + CI
 
+> **Historical task brief (v1.0 era).** Archived implementation prompt for the initial v1.0 installer (`sql/ash--1.0.sql`) and 1.x reader functions. For current 2.0 install, upgrade, and reader API documentation, see [README.md](../README.md) and [docs/REFERENCE.md](../docs/REFERENCE.md).
+
 You already completed Steps 1-2. The schema is installed on PG17 at localhost:5433 user postgres.
 
 Read SPEC.md for all design details. Add to the existing sql/ash--1.0.sql file.

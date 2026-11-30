@@ -594,7 +594,8 @@ its attribution flag describes available raw history, not extension presence.
 Managed services expose different extension and scheduling options; both
 external scheduling and missing pg_stat_statements are supported paths.
 
-`compute_query_id` must be on for useful query attribution:
+`compute_query_id` must be `on` (or `auto` when a preloaded module such as
+`pg_stat_statements` enables query-ID calculation) for useful query attribution:
 
 ```sql
 alter system set compute_query_id = 'on';
@@ -680,8 +681,9 @@ Postgres.
   `buckets_with_data`, and report `minutes_with_data` describe
   facts derived from stored activity, not verified sampling coverage; a
   sampled-idle minute and a sampler outage are indistinguishable. Monitor
-  scheduler health independently. `ash.timeline()` calls these buckets “no
-  stored observation”; that wording does not add heartbeat storage.
+  scheduler health independently. The `ash.timeline()` catalog comment describes
+  these buckets as “no stored observation”; the function returns `NULL` AAS and
+  does not store heartbeats.
 - Sampling generates WAL, but pg_ash does not currently ship a maintained 2.0
   benchmark for a portable per-sample estimate. Measure WAL on the target
   workload.

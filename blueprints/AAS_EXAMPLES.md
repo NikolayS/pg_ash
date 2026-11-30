@@ -60,11 +60,11 @@ select * from ash.periods();
 ```
  period | period_start        | period_end          | source    | bucket   | buckets_with_data | avg_aas | peak_aas | p99_aas
 --------+---------------------+---------------------+-----------+----------+-------------------+---------+----------+---------
- 1m     | 2026-07-04 14:44:00 | 2026-07-04 14:45:00 | raw       | 00:01:00 |                 1 |    2.9  |     3.4  |    3.4
+ 1m     | 2026-07-04 14:44:00 | 2026-07-04 14:45:00 | raw       | 00:01:00 |                 1 |    2.9  |     2.9  |    2.9
  5m     | 2026-07-04 14:40:00 | 2026-07-04 14:45:00 | raw       | 00:01:00 |                 5 |    3.1  |     4.0  |    3.9
- 1h     | 2026-07-04 13:45:00 | 2026-07-04 14:45:00 | rollup_1m | 00:01:00 |                60 |    3.2  |    41.0  |   12.7
+ 1h     | 2026-07-04 13:45:00 | 2026-07-04 14:45:00 | raw       | 00:01:00 |                60 |    3.2  |    41.0  |   12.7
  1d     | 2026-07-03 14:45:00 | 2026-07-04 14:45:00 | rollup_1m | 00:01:00 |              1440 |    2.8  |    41.0  |    6.3
- 1w     | 2026-06-27 14:45:00 | 2026-07-04 14:45:00 | rollup_1h | 00:01:00 |             10080 |    2.6  |    41.0  |    5.9
+ 1w     | 2026-06-27 14:45:00 | 2026-07-04 14:45:00 | rollup_1m | 00:01:00 |             10080 |    2.6  |    41.0  |    5.9
  1mo    | 2026-06-04 14:45:00 | 2026-07-04 14:45:00 | rollup_1h | 00:01:00 |             43200 |    2.5  |    41.0  |    5.7
 ```
 
@@ -126,7 +126,7 @@ returns these same labels on every call — even if the first bucket precedes
 `since` and edge buckets average over their in-window part only.
 
 `ash.chart()` is the human rendering of the same series (stacked by wait
-class, colors optional) — unchanged in spirit from `timeline_chart`.
+event, colors optional) — unchanged in spirit from `timeline_chart`.
 
 ## 3. Drill
 
@@ -370,13 +370,13 @@ select * from ash.daily_peak_backends('7 days');
 (and reported), unit is AAS everywhere:
 
 ```sql
-select * from ash.timeline(since => now() - interval '7 days');  -- auto: 1-hour buckets, rollup_1h
+select * from ash.timeline(since => now() - interval '7 days');  -- auto: 1-hour output buckets; rollup_1m when covered (default 30d), rollup_1h past rollup_1m retention
 ```
 ```
     bucket_start     |  source   | data_points | avg_aas | peak_aas | p99_aas
 ---------------------+-----------+-------------+---------+----------+---------
- 2026-06-28 00:00:00 | rollup_1h |          60 |    2.1  |     4.0  |    3.8
- 2026-06-28 01:00:00 | rollup_1h |          60 |    2.3  |     5.0  |    4.6
+ 2026-06-28 00:00:00 | rollup_1m |          60 |    2.1  |     4.0  |    3.8
+ 2026-06-28 01:00:00 | rollup_1m |          60 |    2.3  |     5.0  |    4.6
  …
 ```
 
@@ -391,10 +391,10 @@ select key, query_text, source, avg_aas, peak_aas, p99_aas,
 from ash.top('database', since => now() - interval '1 hour');
 ```
 ```
-   key    | query_text | source    | avg_aas | peak_aas | p99_aas | backend_seconds |  pct
-----------+------------+-----------+---------+----------+---------+-----------------+------
- shop     |            | rollup_1m |    2.9  |    39.0  |   11.8  |           10440 | 90.6
- metrics  |            | rollup_1m |    0.3  |     2.0  |    1.2  |            1080 |  9.4
+   key    | query_text | source | avg_aas | peak_aas | p99_aas | backend_seconds |  pct
+----------+------------+--------+---------+----------+---------+-----------------+------
+ shop     |            | raw    |    2.9  |    39.0  |   11.8  |           10440 | 90.6
+ metrics  |            | raw    |    0.3  |     2.0  |    1.2  |            1080 |  9.4
 ```
 
 ## 6. Raw evidence
@@ -415,9 +415,9 @@ select * from ash.samples(n => 3, wait_event => 'DataFileRead');
 select * from ash.aas();   -- the last hour, one row
 ```
 ```
-    period_start     |      period_end      | source    | effective_bucket | buckets_expected | buckets_with_data | avg_aas | peak_aas | p99_aas | backend_seconds
----------------------+----------------------+-----------+------------------+------------------+-------------------+---------+----------+---------+-----------------
- 2026-07-04 13:45:00 | 2026-07-04 14:45:00  | rollup_1m | 00:01:00         |               60 |                59 |    3.2  |    41.0  |   12.7  |           11520
+    period_start     |      period_end      | source | effective_bucket | buckets_expected | buckets_with_data | avg_aas | peak_aas | p99_aas | backend_seconds
+---------------------+----------------------+--------+------------------+------------------+-------------------+---------+----------+---------+-----------------
+ 2026-07-04 13:45:00 | 2026-07-04 14:45:00  | raw    | 00:01:00         |               60 |                59 |    3.2  |    41.0  |   12.7  |           11520
 ```
 
 ### `ash.compare()` — before/after a deploy
@@ -435,11 +435,11 @@ from ash.compare(
 );
 ```
 ```
-        key         | source_1   | source_2   | effective_bucket_1 | effective_bucket_2 | avg_aas_1 | avg_aas_2 | avg_delta | peak_aas_1 | peak_aas_2 | p99_aas_1 | p99_aas_2 | pct_1 | pct_2
---------------------+------------+------------+--------------------+--------------------+-----------+-----------+-----------+------------+------------+-----------+-----------+-------+-------
- IO:DataFileRead    | rollup_1m  | rollup_1m  | 00:01:00           | 00:01:00           |      1.1  |     14.0  |    +12.9  |       2.0  |      31.0  |      1.9  |     29.8  |  34.4 |  55.4
- Lock:transactionid | rollup_1m  | rollup_1m  | 00:01:00           | 00:01:00           |      0.2  |      4.6  |     +4.4  |       1.0  |      12.0  |      0.9  |     11.2  |   6.3 |  18.4
- CPU*               | rollup_1m  | rollup_1m  | 00:01:00           | 00:01:00           |      1.7  |      3.8  |     +2.1  |       3.0  |       6.0  |      2.8  |      5.7  |  53.1 |  14.9
+        key         | source_1 | source_2 | effective_bucket_1 | effective_bucket_2 | avg_aas_1 | avg_aas_2 | avg_delta | peak_aas_1 | peak_aas_2 | p99_aas_1 | p99_aas_2 | pct_1 | pct_2
+--------------------+----------+----------+--------------------+--------------------+-----------+-----------+-----------+------------+------------+-----------+-----------+-------+-------
+ IO:DataFileRead    | raw      | raw      | 00:01:00           | 00:01:00           |      1.1  |     14.0  |    +12.9  |       2.0  |      31.0  |      1.9  |     29.8  |  34.4 |  55.4
+ Lock:transactionid | raw      | raw      | 00:01:00           | 00:01:00           |      0.2  |      4.6  |     +4.4  |       1.0  |      12.0  |      0.9  |     11.2  |   6.3 |  18.4
+ CPU*               | raw      | raw      | 00:01:00           | 00:01:00           |      1.7  |      3.8  |     +2.1  |       3.0  |       6.0  |      2.8  |      5.7  |  53.1 |  14.9
 ```
 
 ### `ash.report()` — one JSON load report per period (machine ingest)
@@ -449,16 +449,16 @@ select ash.report(since => '2026-07-04 00:00', until => '2026-07-05 00:00');
 ```
 ```json
 {
-  "aas_avg":     {"total": 3.2, "cpu": 1.8, "io": 0.9, "ipc": 0.2, "lock": 0.2, "lwlock": 0.1},
-  "aas_worst1m": {"total": 41.0, "cpu": 6.0, "io": 31.0, "ipc": 1.0, "lock": 12.0, "lwlock": 3.0},
-  "aas_p99":     {"total": 12.7, "cpu": 4.1, "io": 6.2, "ipc": 0.8, "lock": 2.3, "lwlock": 0.9},
-  "aas_p999":    {"total": 38.5, "cpu": 5.8, "io": 28.9, "ipc": 1.0, "lock": 10.4, "lwlock": 2.7},
-  "top_events_worst1m":   {"io": ["DataFileRead(29.8)", "DataFileWrite(1.1)"], "ipc": ["WalSyncMethodAssign(0.4)"], "lock": ["transactionid(9.7)"], "lwlock": ["WALWrite(1.9)"]},
-  "top_events_p99":       {"io": ["DataFileRead(5.1)"], "ipc": [], "lock": ["transactionid(1.4)"], "lwlock": []},
-  "top_events_p999":      {"io": ["DataFileRead(27.0)"], "ipc": [], "lock": ["transactionid(8.8)"], "lwlock": ["WALWrite(1.6)"]},
-  "top_queryids_worst1m": {"total": ["8231004856741017(28.4)"], "io": ["8231004856741017(26.1)"], "ipc": [], "lock": ["-882290014352918(8.9)"], "lwlock": []},
-  "top_queryids_p99":     {"total": ["8231004856741017(4.9)"], "io": ["8231004856741017(4.4)"], "ipc": [], "lock": [], "lwlock": []},
-  "top_queryids_p999":    {"total": ["8231004856741017(24.7)"], "io": ["8231004856741017(23.0)"], "ipc": [], "lock": ["-882290014352918(8.1)"], "lwlock": []},
+  "aas_avg":     {"total": 3.2, "cpu": 1.8, "io": 0.9, "ipc": 0.2, "lock": 0.2, "lwlock": 0.1, "buffer": 0.0},
+  "aas_worst1m": {"total": 41.0, "cpu": 6.0, "io": 31.0, "ipc": 1.0, "lock": 12.0, "lwlock": 3.0, "buffer": 0.0},
+  "aas_p99":     {"total": 12.7, "cpu": 4.1, "io": 6.2, "ipc": 0.8, "lock": 2.3, "lwlock": 0.9, "buffer": 0.0},
+  "aas_p999":    {"total": 38.5, "cpu": 5.8, "io": 28.9, "ipc": 1.0, "lock": 10.4, "lwlock": 2.7, "buffer": 0.0},
+  "top_events_worst1m":   {"io": ["DataFileRead(29.8)", "DataFileWrite(1.1)"], "ipc": ["WalSyncMethodAssign(0.4)"], "lock": ["transactionid(9.7)"], "lwlock": ["WALWrite(1.9)"], "buffer": []},
+  "top_events_p99":       {"io": ["DataFileRead(5.1)"], "ipc": [], "lock": ["transactionid(1.4)"], "lwlock": [], "buffer": []},
+  "top_events_p999":      {"io": ["DataFileRead(27.0)"], "ipc": [], "lock": ["transactionid(8.8)"], "lwlock": ["WALWrite(1.6)"], "buffer": []},
+  "top_queryids_worst1m": {"total": ["8231004856741017(28.4)"], "io": ["8231004856741017(26.1)"], "ipc": [], "lock": ["-882290014352918(8.9)"], "lwlock": [], "buffer": []},
+  "top_queryids_p99":     {"total": ["8231004856741017(4.9)"], "io": ["8231004856741017(4.4)"], "ipc": [], "lock": [], "lwlock": [], "buffer": []},
+  "top_queryids_p999":    {"total": ["8231004856741017(24.7)"], "io": ["8231004856741017(23.0)"], "ipc": [], "lock": ["-882290014352918(8.1)"], "lwlock": [], "buffer": []},
   "top_queryids_available": true,
   "coverage": {
     "from": "2026-07-04T00:00:00+00:00",
