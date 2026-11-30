@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Reproducible overhead & saturation benchmark harness for pg_ash (#226).
+"""Reproducible overhead and saturation benchmark harness for pg_ash (#226).
 
 Runs controlled pgbench workloads against a disposable PostgreSQL cluster
 across sampling cadences (off, 1s, 15s), concurrency levels (10, 50, 100),
-and pg_stat_statements modes (on, off), recording:
+vCPU limits (optional taskset pinning on Linux), and pg_stat_statements modes
+(on, off), recording:
   - Workload TPS and latency percentiles (avg, p50, p95, p99)
   - Host CPU breakdown (/proc/stat user/sys/iowait/idle)
-  - WAL bytes/sec and pg_stat_wal deltas (plus SELECT-only WAL isolation)
+  - WAL bytes/sec and pg_stat_wal deltas
   - On-disk growth per day for raw samples, query_map, rollup_1m, rollup_1h
   - Sampler health: sample_ts count, skipped/missed/insert_errors, avg active
   - Optional perf CPU flame graphs on the saturation cell
@@ -21,14 +22,17 @@ import json
 import math
 import os
 import platform
+import pwd
+import re
 import shutil
 import statistics
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+SIZE_GUC_RE = re.compile(r"^[1-9][0-9]*(?:kB|MB|GB|TB)$")
 
 
 def run_cmd(
@@ -37,10 +41,13 @@ def run_cmd(
     env: dict[str, str] | None = None,
     check: bool = True,
     capture: bool = True,
-    user: str | None = None,
+    as_postgres: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    if user is not None:
-        cmd = ["su", "-", user, "-c", subprocess.list2cmdline(cmd)]
+    if as_postgres:
+        if shutil.which("runuser"):
+            cmd = ["runuser", "-u", "postgres", "--", *cmd]
+        else:
+            cmd = ["sudo", "-u", "postgres", "--", *cmd]
     return subprocess.run(
         cmd,
         env=env,
@@ -49,6 +56,11 @@ def run_cmd(
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.PIPE if capture else None,
     )
+
+
+def chown_postgres(path: Path) -> None:
+    pw = pwd.getpwnam("postgres")
+    os.chown(path, pw.pw_uid, pw.pw_gid)
 
 
 def psql_scalar(port: int, db: str, sql: str) -> str:
@@ -117,7 +129,7 @@ def psql_file(port: int, db: str, path: Path) -> None:
 
 
 def read_proc_stat() -> tuple[int, int, int, int, int]:
-    """Return (user, nice, system, idle, iowait, total) -> (user+nice, sys, iowait, idle, total)."""
+    """Return (user+nice, sys+irq+softirq, iowait, idle, total) jiffies."""
     line = Path("/proc/stat").read_text().splitlines()[0]
     parts = [int(x) for x in line.split()[1:9]]
     user, nice, system, idle, iowait, irq, softirq, steal = parts
@@ -187,7 +199,7 @@ def parse_pgbench_stdout(stdout: str) -> dict[str, float]:
     return {"tps": round(tps, 2), "latency_avg_ms": round(lat_avg, 3), "transactions": txns}
 
 
-def collect_host_info(pg_bin: Path, port: int) -> dict[str, Any]:
+def collect_host_info(pg_bin: Path, port: int, vcpu_limit: int | None) -> dict[str, Any]:
     lscpu_out = run_cmd(["lscpu"]).stdout
     model = ""
     cpus = os.cpu_count() or 0
@@ -208,7 +220,8 @@ def collect_host_info(pg_bin: Path, port: int) -> dict[str, Any]:
         "kernel": platform.release(),
         "arch": platform.machine(),
         "cpu_model": model,
-        "vcpus": cpus,
+        "vcpus": vcpu_limit or cpus,
+        "host_vcpus": cpus,
         "ram_gib": round(mem_kb / (1024 * 1024), 2),
         "postgres_version": pg_ver,
         "pg_cron_version": cron_ver,
@@ -218,17 +231,29 @@ def collect_host_info(pg_bin: Path, port: int) -> dict[str, Any]:
 
 def init_cluster(
     pg_bin: Path,
-    pgdata: Path,
+    work_dir: Path,
     port: int,
     shared_buffers: str,
     preload_pgss: bool,
     cron_log_run: str,
-) -> None:
+    max_connections: int,
+) -> Path:
+    if not SIZE_GUC_RE.fullmatch(shared_buffers):
+        raise ValueError(f"invalid --shared-buffers value: {shared_buffers!r}")
+    if cron_log_run not in ("on", "off"):
+        raise ValueError(f"invalid --cron-log-run value: {cron_log_run!r}")
+    pgdata = work_dir / "pgdata"
     if pgdata.exists():
-        run_cmd([str(pg_bin / "pg_ctl"), "-D", str(pgdata), "-m", "immediate", "stop"], user="postgres", check=False)
+        run_cmd(
+            [str(pg_bin / "pg_ctl"), "-D", str(pgdata), "-m", "immediate", "stop"],
+            as_postgres=True,
+            check=False,
+        )
         shutil.rmtree(pgdata)
-    pgdata.parent.mkdir(parents=True, exist_ok=True)
-    run_cmd(["chown", "-R", "postgres:postgres", str(pgdata.parent)])
+    work_dir.mkdir(parents=True, exist_ok=True)
+    chown_postgres(work_dir)
+    pgdata.mkdir(mode=0o700, exist_ok=True)
+    chown_postgres(pgdata)
     run_cmd(
         [
             str(pg_bin / "initdb"),
@@ -238,13 +263,13 @@ def init_cluster(
             "--encoding=UTF8",
             "--no-locale",
         ],
-        user="postgres",
+        as_postgres=True,
     )
     preload = "pg_cron,pg_stat_statements" if preload_pgss else "pg_cron"
     conf = f"""
 listen_addresses = '127.0.0.1'
 port = {port}
-max_connections = 250
+max_connections = {max_connections}
 shared_buffers = '{shared_buffers}'
 effective_cache_size = '24GB'
 work_mem = '16MB'
@@ -260,37 +285,37 @@ shared_preload_libraries = '{preload}'
 cron.database_name = 'bench'
 cron.use_background_workers = on
 cron.log_run = {cron_log_run}
-cron.max_running_jobs = 16
 log_min_messages = warning
 """
     if preload_pgss:
         conf += "pg_stat_statements.max = 5000\npg_stat_statements.track = 'all'\n"
-    with open(pgdata / "postgresql.auto.conf", "w", encoding="utf-8") as fh:
-        fh.write(conf.lstrip())
-    run_cmd(["chown", "postgres:postgres", str(pgdata / "postgresql.auto.conf")])
+    auto_conf = pgdata / "postgresql.auto.conf"
+    auto_conf.write_text(conf.lstrip())
+    chown_postgres(auto_conf)
+    return pgdata
 
 
-def start_cluster(pg_bin: Path, pgdata: Path, logfile: Path) -> None:
-    run_cmd(
-        [
-            str(pg_bin / "pg_ctl"),
-            "-D",
-            str(pgdata),
-            "-l",
-            str(logfile),
-            "-w",
-            "-t",
-            "60",
-            "start",
-        ],
-        user="postgres",
-    )
+def start_cluster(pg_bin: Path, pgdata: Path, logfile: Path, vcpu_limit: int | None) -> None:
+    cmd = [
+        str(pg_bin / "pg_ctl"),
+        "-D",
+        str(pgdata),
+        "-l",
+        str(logfile),
+        "-w",
+        "-t",
+        "60",
+        "start",
+    ]
+    if vcpu_limit is not None:
+        cmd = ["taskset", "-c", f"0-{vcpu_limit - 1}", *cmd]
+    run_cmd(cmd, as_postgres=True)
 
 
 def stop_cluster(pg_bin: Path, pgdata: Path) -> None:
     run_cmd(
         [str(pg_bin / "pg_ctl"), "-D", str(pgdata), "-m", "fast", "-w", "stop"],
-        user="postgres",
+        as_postgres=True,
         check=False,
     )
 
@@ -302,6 +327,7 @@ def restart_with_pgss(
     port: int,
     preload_pgss: bool,
     cron_log_run: str,
+    vcpu_limit: int | None,
 ) -> None:
     stop_cluster(pg_bin, pgdata)
     preload = "pg_cron,pg_stat_statements" if preload_pgss else "pg_cron"
@@ -319,8 +345,8 @@ def restart_with_pgss(
         lines.append("pg_stat_statements.max = 5000")
         lines.append("pg_stat_statements.track = 'all'")
     auto_conf.write_text("\n".join(lines) + "\n")
-    run_cmd(["chown", "postgres:postgres", str(auto_conf)])
-    start_cluster(pg_bin, pgdata, logfile)
+    chown_postgres(auto_conf)
+    start_cluster(pg_bin, pgdata, logfile, vcpu_limit)
     if preload_pgss:
         psql_exec(port, "bench", "create extension if not exists pg_stat_statements;")
     else:
@@ -374,22 +400,19 @@ def run_single_trial(
     sampling_rate: float,
     capture_perf: bool,
     perf_out_dir: Path | None,
+    flamegraph_dir: Path,
     perf_tag: str,
 ) -> dict[str, Any]:
     reset_ash_state(port, installer, unlogged=unlogged)
-    # Remove any lingering pg_cron jobs before starting cleanly
     psql_exec(port, "bench", "checkpoint;")
 
     if cadence == "1s":
         psql_exec(port, "bench", "select * from ash.start('1 second');")
     elif cadence == "15s":
         psql_exec(port, "bench", "select * from ash.start('15 seconds');")
-    elif cadence == "off":
-        pass
-    else:
+    elif cadence != "off":
         raise ValueError(f"unsupported cadence: {cadence}")
 
-    # Wait 2s so pg_cron background worker picks up any new job before warmup
     if cadence != "off":
         time.sleep(2)
 
@@ -410,17 +433,12 @@ def run_single_trial(
     ]
     if workload == "select-only":
         bench_base.append("-S")
-    elif workload == "tpcb":
-        pass
-    else:
+    elif workload != "tpcb":
         raise ValueError(f"unsupported workload: {workload}")
 
-    # Short warmup (populate buffers / plans / establish connections)
     if warmup > 0:
         run_cmd(bench_base + ["-T", str(warmup), "bench"])
 
-    # Clear ash tables right after warmup? No, keep sampler running continuously
-    # and take exact before/after snapshots of ash metrics, WAL, and pg_stat_wal!
     if pgss:
         psql_exec(port, "bench", "select pg_stat_statements_reset();")
     psql_exec(port, "bench", "select pg_stat_reset_shared('wal');")
@@ -461,31 +479,40 @@ def run_single_trial(
             f"--sampling-rate={sampling_rate}",
             "bench",
         ]
-        if capture_perf and perf_out_dir is not None:
-            perf_out_dir.mkdir(parents=True, exist_ok=True)
-            perf_data_path = perf_out_dir / f"{perf_tag}.perf.data"
-            perf_proc = subprocess.Popen(
-                [
-                    "perf",
-                    "record",
-                    "-F",
-                    "99",
-                    "-a",
-                    "-g",
-                    "-o",
-                    str(perf_data_path),
-                    "--",
-                    "sleep",
-                    str(max(5, duration - 2)),
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
+        try:
+            if capture_perf and perf_out_dir is not None:
+                perf_out_dir.mkdir(parents=True, exist_ok=True)
+                perf_data_path = perf_out_dir / f"{perf_tag}.perf.data"
+                perf_proc = subprocess.Popen(
+                    [
+                        "perf",
+                        "record",
+                        "-F",
+                        "99",
+                        "-a",
+                        "-g",
+                        "-o",
+                        str(perf_data_path),
+                        "--",
+                        "sleep",
+                        str(max(5, duration - 2)),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
 
-        res = run_cmd(cmd)
-        if perf_proc is not None:
-            perf_proc.wait(timeout=60)
+            res = run_cmd(cmd)
+        finally:
+            if perf_proc is not None:
+                try:
+                    perf_stdout, perf_stderr = perf_proc.communicate(timeout=60)
+                except subprocess.TimeoutExpired:
+                    perf_proc.kill()
+                    perf_proc.communicate()
+                    raise RuntimeError(f"perf record timed out for {perf_tag}")
+                if perf_proc.returncode != 0:
+                    raise RuntimeError(f"perf record failed ({perf_proc.returncode}): {perf_stderr}")
 
         t1 = time.monotonic()
         cpu_after = read_proc_stat()
@@ -527,7 +554,6 @@ def run_single_trial(
             )
         )
 
-        # Grab pg_stat_statements breakdown for ash.take_sample / ash.run_take_sample
         pgss_sampler: dict[str, Any] = {}
         if pgss:
             pgss_json = psql_scalar(
@@ -551,16 +577,12 @@ def run_single_trial(
             )
             pgss_sampler = {"ash_statements": json.loads(pgss_json)}
 
-        # Stop sampling cleanly before checking rollup disk sizes
         if cadence != "off":
             psql_exec(port, "bench", "select * from ash.stop();")
             time.sleep(1)
 
-        # Measure rollup_1m and rollup_1h storage size after rolling up captured data
         rollup_stats: dict[str, Any] = {}
         if cadence != "off":
-            # Force rollup_minute + rollup_hour on what was captured (only complete minutes roll up;
-            # also report exact raw tuple bytes per sample_ts so daily projection is exact).
             raw_tuple_bytes = int(
                 psql_scalar(
                     port,
@@ -568,9 +590,7 @@ def run_single_trial(
                     f"select coalesce(sum(pg_column_size(s)), 0) from ash.sample s where s.sample_ts > {pre_snap['max_ts']};",
                 )
             )
-            qmap_rows = int(
-                psql_scalar(port, "bench", "select count(*) from ash.query_map_all;")
-            )
+            qmap_rows = int(psql_scalar(port, "bench", "select count(*) from ash.query_map_all;"))
             rollup_stats = {
                 "raw_tuple_bytes_window": raw_tuple_bytes,
                 "qmap_rows_total": qmap_rows,
@@ -579,7 +599,6 @@ def run_single_trial(
         bench_metrics = parse_pgbench_stdout(res.stdout)
         lat_pcts = parse_pgbench_logs(log_prefix)
 
-    # Fold flamegraph if perf ran
     perf_summary: dict[str, Any] = {}
     if perf_data_path is not None and perf_data_path.exists() and perf_out_dir is not None:
         script_txt = perf_out_dir / f"{perf_tag}.perf.script"
@@ -587,50 +606,46 @@ def run_single_trial(
         svg_path = perf_out_dir / f"{perf_tag}.svg"
         script_res = run_cmd(["perf", "script", "-i", str(perf_data_path)])
         script_txt.write_text(script_res.stdout)
-        fg_dir = Path("/opt/FlameGraph")
-        if fg_dir.exists():
-            fold_res = run_cmd(
-                [str(fg_dir / "stackcollapse-perf.pl"), str(script_txt)]
-            )
+        if flamegraph_dir.exists():
+            fold_res = run_cmd([str(flamegraph_dir / "stackcollapse-perf.pl"), str(script_txt)])
             folded_txt.write_text(fold_res.stdout)
             svg_res = run_cmd(
                 [
-                    str(fg_dir / "flamegraph.pl"),
+                    str(flamegraph_dir / "flamegraph.pl"),
                     "--title",
                     f"pg_ash CPU Flame Graph ({perf_tag})",
                     str(folded_txt),
                 ]
             )
             svg_path.write_text(svg_res.stdout)
-            # Compute exact sample share for pg_cron / ash / pg_stat_activity / plpgsql
-            total_samples = 0
-            pg_samples = 0
-            cron_samples = 0
-            stat_activity_samples = 0
-            plpgsql_samples = 0
+            total_samples = pg_samples = cron_samples = stat_activity_samples = plpgsql_samples = 0
             for line in fold_res.stdout.splitlines():
                 if not line.strip():
                     continue
                 stack, cnt_s = line.rsplit(" ", 1)
                 cnt = int(cnt_s)
                 total_samples += cnt
-                if stack.startswith("postgres;") or "postgres" in stack.split(";")[0]:
+                if stack.startswith("postgres;"):
                     pg_samples += cnt
                 if "pg_cron" in stack or "CronBackgroundWorker" in stack:
                     cron_samples += cnt
-                if "pg_stat_get_activity" in stack or "pgstat_fetch_stat_beentry" in stack or "pgstat_read_current_status" in stack:
+                if (
+                    "pg_stat_get_activity" in stack
+                    or "pgstat_fetch_stat_beentry" in stack
+                    or "pgstat_read_current_status" in stack
+                ):
                     stat_activity_samples += cnt
                 if "plpgsql" in stack:
                     plpgsql_samples += cnt
             perf_summary = {
-                "total_cpu_samples": total_samples,
-                "postgres_cpu_samples": pg_samples,
+                "total_samples": total_samples,
+                "postgres_samples": pg_samples,
                 "pg_cron_samples": cron_samples,
                 "pg_stat_activity_samples": stat_activity_samples,
                 "plpgsql_samples": plpgsql_samples,
-                "pg_stat_activity_pct_of_total": round(100.0 * stat_activity_samples / max(1, total_samples), 3),
-                "plpgsql_pct_of_total": round(100.0 * plpgsql_samples / max(1, total_samples), 3),
-                "pg_cron_pct_of_total": round(100.0 * cron_samples / max(1, total_samples), 3),
+                "pg_cron_pct": round(100.0 * cron_samples / max(1, total_samples), 3),
+                "pg_stat_activity_pct": round(100.0 * stat_activity_samples / max(1, total_samples), 3),
+                "plpgsql_pct": round(100.0 * plpgsql_samples / max(1, total_samples), 3),
                 "svg_path": str(svg_path),
             }
 
@@ -641,15 +656,23 @@ def run_single_trial(
     missed_delta = int(post_snap["missed_samples"]) - int(pre_snap["missed_samples"])
     insert_err_delta = int(post_snap["insert_errors"]) - int(pre_snap["insert_errors"])
 
-    # Harness correctness assertion per #226 test plan:
+    # Strict harness validity assertions per #226 test plan:
     valid = True
     invalid_reason = ""
-    if cadence != "off":
-        expected_min = max(1, int(duration // (1 if cadence == "1s" else 15)) - 2)
+    if insert_err_delta > 0:
+        valid = False
+        invalid_reason = f"sampler recorded insert_errors_delta={insert_err_delta}"
+    elif cadence == "off":
+        if ticks_captured != 0 or int(post_snap["window_sample_rows"]) != 0:
+            valid = False
+            invalid_reason = f"control cell unexpectedly captured ticks={ticks_captured}"
+    else:
+        expected_min = max(1, int(duration * 0.80)) if cadence == "1s" else max(1, (duration // 15) - 1)
+        accounted = ticks_captured + skipped_delta + missed_delta
         if ticks_captured == 0 or int(post_snap["window_sample_rows"]) == 0:
             valid = False
             invalid_reason = f"no samples captured (ticks={ticks_captured})"
-        elif ticks_captured + skipped_delta + missed_delta < max(1, expected_min // 2):
+        elif accounted < expected_min:
             valid = False
             invalid_reason = (
                 f"too few accounted ticks ({ticks_captured} captured, "
@@ -662,10 +685,11 @@ def run_single_trial(
         else 0.0
     )
     samples_per_day = 86400 if cadence == "1s" else (5760 if cadence == "15s" else 0)
-    # Include ~28 byte heap tuple header + 4 byte item pointer + ~24 byte btree index overhead per row
-    est_raw_mb_per_day = round(
-        ((bytes_per_sample + 56.0) * samples_per_day) / (1024 * 1024), 2
-    ) if cadence != "off" else 0.0
+    est_raw_mb_per_day = (
+        round(((bytes_per_sample + 56.0) * samples_per_day) / (1024 * 1024), 2)
+        if cadence != "off"
+        else 0.0
+    )
 
     return {
         "workload": workload,
@@ -706,11 +730,9 @@ def run_single_trial(
     }
 
 
-def measure_rollup_tier_sizes(port: int, installer: Path) -> dict[str, Any]:
-    """Measure exact per-minute and per-hour rollup row sizes on a 100-session workload."""
+def measure_rollup_tier_sizes(port: int, installer: Path, hours: int = 24) -> dict[str, Any]:
+    """Measure exact raw, rollup_1m, and rollup_1h storage sizes over `hours` full hours."""
     reset_ash_state(port, installer, unlogged=False)
-    # Register 5 realistic wait events and 50 distinct query IDs, then seed 2 full hours
-    # (7,200 1-second samples at 100 active sessions each) and run rollup_minute() + rollup_hour().
     psql_exec(
         port,
         "bench",
@@ -730,7 +752,7 @@ def measure_rollup_tier_sizes(port: int, installer: Path) -> dict[str, Any]:
     psql_scalar(
         port,
         "bench",
-        """
+        f"""
         with w as (
           select id::int4 as id, row_number() over (order by id) as rn
           from ash.wait_event_map
@@ -757,8 +779,8 @@ def measure_rollup_tier_sizes(port: int, installer: Path) -> dict[str, Any]:
             100,
             p.packed
           from generate_series(
-            (floor(ash.ts_from_timestamptz(now() - interval '3 hours') / 60) * 60)::int4,
-            (floor(ash.ts_from_timestamptz(now() - interval '1 hour') / 60) * 60)::int4 - 1
+            (floor(ash.ts_from_timestamptz(now() - interval '{hours + 1} hours') / 3600) * 3600)::int4,
+            (floor(ash.ts_from_timestamptz(now() - interval '1 hour') / 3600) * 3600)::int4 - 1
           ) as s(ts),
           packed_one p
           returning 1
@@ -766,8 +788,11 @@ def measure_rollup_tier_sizes(port: int, installer: Path) -> dict[str, Any]:
         select count(*) from ins;
         """,
     )
-    psql_exec(port, "bench", "select ash.rollup_minute();")
-    psql_exec(port, "bench", "select ash.rollup_hour();")
+    # Loop rollup_minute() and rollup_hour() until caught up (default batch_limit = 60 minutes)
+    while int(psql_scalar(port, "bench", "select ash.rollup_minute();")) > 0:
+        pass
+    while int(psql_scalar(port, "bench", "select ash.rollup_hour();")) > 0:
+        pass
     psql_exec(port, "bench", "vacuum analyze ash.sample_0, ash.query_map_0, ash.rollup_1m, ash.rollup_1h;")
     stats = json.loads(
         psql_scalar(
@@ -783,24 +808,29 @@ def measure_rollup_tier_sizes(port: int, installer: Path) -> dict[str, Any]:
               'rollup_1m_bytes_per_row', round(pg_total_relation_size('ash.rollup_1m')::numeric / greatest(1, (select count(*) from ash.rollup_1m)), 1),
               'rollup_1h_rows', (select count(*) from ash.rollup_1h),
               'rollup_1h_total_bytes', pg_total_relation_size('ash.rollup_1h'),
-              'rollup_1h_bytes_per_row', round(pg_total_relation_size('ash.rollup_1h')::numeric / greatest(1, (select count(*) from ash.rollup_1h)), 1)
+              'rollup_1h_bytes_per_row', round(pg_total_relation_size('ash.rollup_1h')::numeric / greatest(1, (select count(*) from ash.rollup_1h)), 1),
+              'rollup_1h_avg_tuple_bytes', round((select avg(pg_column_size(r)) from ash.rollup_1h r)::numeric, 1)
             )::text;
             """,
         )
     )
+    if int(stats["rollup_1h_rows"]) < hours:
+        raise RuntimeError(f"expected {hours} rollup_1h rows, got {stats['rollup_1h_rows']}")
     stats["est_raw_1s_mb_per_day"] = round(float(stats["raw_bytes_per_sample"]) * 86400 / (1024 * 1024), 2)
     stats["est_rollup_1m_mb_per_day_per_db"] = round(float(stats["rollup_1m_bytes_per_row"]) * 1440 / (1024 * 1024), 3)
-    stats["est_rollup_1h_mb_per_day_per_db"] = round(float(stats["rollup_1h_bytes_per_row"]) * 24 / (1024 * 1024), 4)
+    stats["est_rollup_1h_kb_per_day_per_db"] = round(float(stats["rollup_1h_bytes_per_row"]) * 24 / 1024, 2)
     return stats
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pg-bin", type=Path, default=Path("/usr/lib/postgresql/18/bin"))
-    parser.add_argument("--pgdata", type=Path, default=Path("/var/lib/pgash-bench/pgdata"))
+    parser.add_argument("--work-dir", type=Path, default=Path("/var/lib/pgash-bench"))
     parser.add_argument("--port", type=int, default=55432)
     parser.add_argument("--installer", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--flamegraph-dir", type=Path, default=Path("/opt/FlameGraph"))
+    parser.add_argument("--vcpu", type=int, default=None, help="Optional vCPU cap via taskset (Linux)")
     parser.add_argument("--scale", type=int, default=100)
     parser.add_argument("--shared-buffers", default="8GB")
     parser.add_argument("--duration", type=int, default=30)
@@ -812,31 +842,36 @@ def main() -> None:
     parser.add_argument("--clients", default="10,50,100")
     parser.add_argument("--pgss-modes", default="on,off")
     parser.add_argument("--workloads", default="tpcb,select-only")
-    parser.add_argument("--cron-log-run", default="off")
+    parser.add_argument("--cron-log-run", choices=("on", "off"), default="off")
     parser.add_argument("--flamegraph", action="store_true")
     parser.add_argument("--include-unlogged-wal", action="store_true")
     args = parser.parse_args()
 
     os.environ["PATH"] = f"{args.pg_bin}:{os.environ.get('PATH', '')}"
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    logfile = args.pgdata.parent / "postgres.log"
+    logfile = args.work_dir / "postgres.log"
     cadences = [c.strip() for c in args.cadences.split(",") if c.strip()]
     client_counts = [int(c.strip()) for c in args.clients.split(",") if c.strip()]
-    pgss_modes = [m.strip() == "on" for m in args.pgss_modes.split(",") if m.strip()]
+    raw_pgss = [m.strip() for m in args.pgss_modes.split(",") if m.strip()]
+    if not raw_pgss or any(m not in ("on", "off") for m in raw_pgss):
+        raise SystemExit(f"invalid --pgss-modes: {args.pgss_modes!r} (expected comma-separated on/off)")
+    pgss_modes = [m == "on" for m in raw_pgss]
     workloads = [w.strip() for w in args.workloads.split(",") if w.strip()]
+    max_connections = max(250, max(client_counts) + 50)
 
-    init_cluster(
+    pgdata = init_cluster(
         args.pg_bin,
-        args.pgdata,
+        args.work_dir,
         args.port,
         args.shared_buffers,
         preload_pgss=pgss_modes[0],
         cron_log_run=args.cron_log_run,
+        max_connections=max_connections,
     )
-    start_cluster(args.pg_bin, args.pgdata, logfile)
+    start_cluster(args.pg_bin, pgdata, logfile, args.vcpu)
     try:
         setup_bench_db(args.port, args.scale, args.installer, preload_pgss=pgss_modes[0])
-        host_info = collect_host_info(args.pg_bin, args.port)
+        host_info = collect_host_info(args.pg_bin, args.port, args.vcpu)
         print("HOST:", json.dumps(host_info), flush=True)
 
         trials: list[dict[str, Any]] = []
@@ -846,19 +881,18 @@ def main() -> None:
             if pgss != current_pgss:
                 restart_with_pgss(
                     args.pg_bin,
-                    args.pgdata,
+                    pgdata,
                     logfile,
                     args.port,
                     preload_pgss=pgss,
                     cron_log_run=args.cron_log_run,
+                    vcpu_limit=args.vcpu,
                 )
                 current_pgss = pgss
             for workload in workloads:
-                # For select-only WAL/CPU isolation, only need pgss=on unless user asked otherwise
                 if workload == "select-only" and not pgss and len(pgss_modes) > 1:
                     continue
                 for clients in client_counts:
-                    # Interleave repeats across cadences to avoid time-drift bias
                     for rep in range(1, args.repeats + 1):
                         order = cadences if rep % 2 == 1 else list(reversed(cadences))
                         for cadence in order:
@@ -886,6 +920,7 @@ def main() -> None:
                                 sampling_rate=args.sampling_rate,
                                 capture_perf=want_perf,
                                 perf_out_dir=args.output_dir / "flamegraphs" if want_perf else None,
+                                flamegraph_dir=args.flamegraph_dir,
                                 perf_tag=tag,
                             )
                             t["repeat"] = rep
@@ -896,11 +931,11 @@ def main() -> None:
                                 f"cpu_busy={t['cpu']['busy_pct']}% wal={t['wal']['bytes_per_sec']}B/s "
                                 f"ticks={t['sampler']['window_distinct_ts']} "
                                 f"avg_act={t['sampler']['window_avg_active']} "
-                                f"skip={t['sampler']['skipped_delta']} miss={t['sampler']['missed_delta']}",
+                                f"skip={t['sampler']['skipped_delta']} miss={t['sampler']['missed_delta']} "
+                                f"ierr={t['sampler']['insert_errors_delta']}",
                                 flush=True,
                             )
 
-                # Optional unlogged WAL comparison on select-only at max concurrency
                 if args.include_unlogged_wal and workload == "select-only" and pgss:
                     for clients in client_counts:
                         tag = f"{workload}_pgsson_c{clients}_1s_unlogged_r1"
@@ -919,6 +954,7 @@ def main() -> None:
                             sampling_rate=args.sampling_rate,
                             capture_perf=False,
                             perf_out_dir=None,
+                            flamegraph_dir=args.flamegraph_dir,
                             perf_tag=tag,
                         )
                         t["repeat"] = 1
@@ -929,15 +965,16 @@ def main() -> None:
                             f"cpu_busy={t['cpu']['busy_pct']}% wal={t['wal']['bytes_per_sec']}B/s "
                             f"ticks={t['sampler']['window_distinct_ts']} "
                             f"avg_act={t['sampler']['window_avg_active']} "
-                            f"skip={t['sampler']['skipped_delta']} miss={t['sampler']['missed_delta']}",
+                            f"skip={t['sampler']['skipped_delta']} miss={t['sampler']['missed_delta']} "
+                            f"ierr={t['sampler']['insert_errors_delta']}",
                             flush=True,
                         )
 
+        invalid_trials = [t for t in trials if not t["valid"]]
         print("RUN  rollup_tier_sizes", flush=True)
-        rollup_sizes = measure_rollup_tier_sizes(args.port, args.installer)
+        rollup_sizes = measure_rollup_tier_sizes(args.port, args.installer, hours=24)
         print("DONE rollup_tier_sizes:", json.dumps(rollup_sizes), flush=True)
 
-        # Aggregate medians per (workload, pgss, unlogged, clients, cadence)
         grouped: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
         for t in trials:
             key = (t["workload"], t["pgss"], t["unlogged"], t["clients"], t["cadence"])
@@ -946,7 +983,10 @@ def main() -> None:
         summary_rows: list[dict[str, Any]] = []
         for (wl, pgss_b, unlog_b, c, cad), items in sorted(grouped.items()):
             valid_items = [x for x in items if x["valid"]]
-            src = valid_items or items
+            if not valid_items:
+                raise RuntimeError(
+                    f"cell ({wl}, pgss={pgss_b}, unlogged={unlog_b}, c={c}, cad={cad}) had 0 valid trials"
+                )
             row = {
                 "workload": wl,
                 "pgss": "on" if pgss_b else "off",
@@ -955,25 +995,24 @@ def main() -> None:
                 "cadence": cad,
                 "repeats": len(items),
                 "valid_repeats": len(valid_items),
-                "tps_median": round(statistics.median(x["tps"] for x in src), 2),
-                "tps_min": round(min(x["tps"] for x in src), 2),
-                "tps_max": round(max(x["tps"] for x in src), 2),
-                "lat_avg_ms_median": round(statistics.median(x["latency_avg_ms"] for x in src), 3),
-                "p50_ms_median": round(statistics.median(x["p50_ms"] for x in src), 3),
-                "p95_ms_median": round(statistics.median(x["p95_ms"] for x in src), 3),
-                "p99_ms_median": round(statistics.median(x["p99_ms"] for x in src), 3),
-                "cpu_busy_pct_median": round(statistics.median(x["cpu"]["busy_pct"] for x in src), 2),
-                "wal_bps_median": round(statistics.median(x["wal"]["bytes_per_sec"] for x in src), 1),
-                "wal_mb_per_day_median": round(statistics.median(x["wal"]["mb_per_day"] for x in src), 2),
-                "ticks_median": round(statistics.median(x["sampler"]["window_distinct_ts"] for x in src), 1),
-                "avg_active_median": round(statistics.median(x["sampler"]["window_avg_active"] for x in src), 2),
-                "skipped_total": sum(x["sampler"]["skipped_delta"] for x in src),
-                "missed_total": sum(x["sampler"]["missed_delta"] for x in src),
-                "insert_errors_total": sum(x["sampler"]["insert_errors_delta"] for x in src),
+                "tps_median": round(statistics.median(x["tps"] for x in valid_items), 2),
+                "tps_min": round(min(x["tps"] for x in valid_items), 2),
+                "tps_max": round(max(x["tps"] for x in valid_items), 2),
+                "lat_avg_ms_median": round(statistics.median(x["latency_avg_ms"] for x in valid_items), 3),
+                "p50_ms_median": round(statistics.median(x["p50_ms"] for x in valid_items), 3),
+                "p95_ms_median": round(statistics.median(x["p95_ms"] for x in valid_items), 3),
+                "p99_ms_median": round(statistics.median(x["p99_ms"] for x in valid_items), 3),
+                "cpu_busy_pct_median": round(statistics.median(x["cpu"]["busy_pct"] for x in valid_items), 2),
+                "wal_bps_median": round(statistics.median(x["wal"]["bytes_per_sec"] for x in valid_items), 1),
+                "wal_mb_per_day_median": round(statistics.median(x["wal"]["mb_per_day"] for x in valid_items), 2),
+                "ticks_median": round(statistics.median(x["sampler"]["window_distinct_ts"] for x in valid_items), 1),
+                "avg_active_median": round(statistics.median(x["sampler"]["window_avg_active"] for x in valid_items), 2),
+                "skipped_total": sum(x["sampler"]["skipped_delta"] for x in valid_items),
+                "missed_total": sum(x["sampler"]["missed_delta"] for x in valid_items),
+                "insert_errors_total": sum(x["sampler"]["insert_errors_delta"] for x in valid_items),
             }
             summary_rows.append(row)
 
-        # Compute TPS delta % vs matching control (cadence=off)
         controls = {
             (r["workload"], r["pgss"], r["clients"]): r
             for r in summary_rows
@@ -985,14 +1024,8 @@ def main() -> None:
                 r["tps_delta_pct"] = round(
                     100.0 * (r["tps_median"] - ctrl["tps_median"]) / ctrl["tps_median"], 2
                 )
-                r["wal_delta_bps"] = round(r["wal_bps_median"] - ctrl["wal_bps_median"], 1)
-                r["wal_delta_mb_per_day"] = round(
-                    (r["wal_bps_median"] - ctrl["wal_bps_median"]) * 86400 / (1024 * 1024), 2
-                )
             else:
                 r["tps_delta_pct"] = 0.0
-                r["wal_delta_bps"] = 0.0
-                r["wal_delta_mb_per_day"] = 0.0
 
         out_json = {
             "host": host_info,
@@ -1003,11 +1036,12 @@ def main() -> None:
                 "warmup_s": args.warmup,
                 "repeats": args.repeats,
                 "jobs": args.jobs,
+                "vcpu_limit": args.vcpu,
                 "cron_log_run": args.cron_log_run,
                 "installer": str(args.installer),
             },
             "summary": summary_rows,
-            "rollup_tier_sizes": rollup_sizes,
+            "rollup_sizes": rollup_sizes,
             "trials": trials,
         }
         (args.output_dir / "results.json").write_text(json.dumps(out_json, indent=2) + "\n")
@@ -1019,8 +1053,10 @@ def main() -> None:
                 writer.writeheader()
                 writer.writerows(summary_rows)
         print(f"WROTE {args.output_dir / 'results.json'} and {tsv_path}", flush=True)
+        if invalid_trials:
+            raise SystemExit(f"benchmark failed validity check on {len(invalid_trials)} trial(s)")
     finally:
-        stop_cluster(args.pg_bin, args.pgdata)
+        stop_cluster(args.pg_bin, pgdata)
 
 
 if __name__ == "__main__":
