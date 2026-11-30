@@ -1,5 +1,7 @@
 # Partitioned query_map design
 
+> **Historical design note (v1.0/v1.4 era).** Archived design rationale for per-partition `query_map` tables. Note that rollup query pruning (`rollup_min_backend_seconds` in shipped versions) thresholds stored query appearances (weighted by `sample_interval`), not query execution duration. See [docs/REFERENCE.md](../docs/REFERENCE.md) for current 2.0 behavior.
+
 ## Problem
 
 The current `query_map` is a single table with DELETE-based GC. This creates dead tuples — the only source of bloat in pg_ash. On PG14-15, volatile SQL comments can flood query_map with unique query_ids, hitting the 50k hard cap.

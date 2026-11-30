@@ -8,15 +8,15 @@ Grafana dashboards (Dashboard 4 — Wait Sampling).
 
 | Wait event type | Color | Hex | RGB | ANSI code |
 |---|---|---|---|---|
-| CPU* | $\color{#50FA7B}{\rule{40pt}{12pt}}$ green | `#50FA7B` | 80, 250, 123 | `\033[38;2;80;250;123m` |
+| CPU* | $\color{#50FA7B}{\rule{40pt}{12pt}}$ green | `#50FA7B` | 80, 250, 123 | `\033[38;2;080;250;123m` |
 | IdleTx | $\color{#F1FA8C}{\rule{40pt}{12pt}}$ light yellow | `#F1FA8C` | 241, 250, 140 | `\033[38;2;241;250;140m` |
-| IO | $\color{#1E64FF}{\rule{40pt}{12pt}}$ vivid blue | `#1E64FF` | 30, 100, 255 | `\033[38;2;30;100;255m` |
-| Lock | $\color{#FF5555}{\rule{40pt}{12pt}}$ red | `#FF5555` | 255, 85, 85 | `\033[38;2;255;85;85m` |
+| IO | $\color{#1E64FF}{\rule{40pt}{12pt}}$ vivid blue | `#1E64FF` | 30, 100, 255 | `\033[38;2;030;100;255m` |
+| Lock | $\color{#FF5555}{\rule{40pt}{12pt}}$ red | `#FF5555` | 255, 85, 85 | `\033[38;2;255;085;085m` |
 | LWLock | $\color{#FF79C6}{\rule{40pt}{12pt}}$ pink | `#FF79C6` | 255, 121, 198 | `\033[38;2;255;121;198m` |
-| IPC | $\color{#00C8FF}{\rule{40pt}{12pt}}$ cyan | `#00C8FF` | 0, 200, 255 | `\033[38;2;0;200;255m` |
+| IPC | $\color{#00C8FF}{\rule{40pt}{12pt}}$ cyan | `#00C8FF` | 0, 200, 255 | `\033[38;2;000;200;255m` |
 | Client | $\color{#FFDC64}{\rule{40pt}{12pt}}$ yellow | `#FFDC64` | 255, 220, 100 | `\033[38;2;255;220;100m` |
-| Timeout | $\color{#FFA500}{\rule{40pt}{12pt}}$ orange | `#FFA500` | 255, 165, 0 | `\033[38;2;255;165;0m` |
-| Buffer / BufferPin | $\color{#00D2B4}{\rule{40pt}{12pt}}$ teal | `#00D2B4` | 0, 210, 180 | `\033[38;2;0;210;180m` |
+| Timeout | $\color{#FFA500}{\rule{40pt}{12pt}}$ orange | `#FFA500` | 255, 165, 0 | `\033[38;2;255;165;000m` |
+| Buffer / BufferPin | $\color{#00D2B4}{\rule{40pt}{12pt}}$ teal | `#00D2B4` | 0, 210, 180 | `\033[38;2;000;210;180m` |
 | Activity | $\color{#9664FF}{\rule{40pt}{12pt}}$ purple | `#9664FF` | 150, 100, 255 | `\033[38;2;150;100;255m` |
 | Extension | $\color{#BE96FF}{\rule{40pt}{12pt}}$ light purple | `#BE96FF` | 190, 150, 255 | `\033[38;2;190;150;255m` |
 | Unknown/Other | $\color{#B4B4B4}{\rule{40pt}{12pt}}$ gray | `#B4B4B4` | 180, 180, 180 | `\033[38;2;180;180;180m` |
@@ -39,15 +39,14 @@ GNOME Terminal, VS Code integrated terminal, etc.).
 - **Aligned with PostgresAI monitoring** — same semantic mapping as the Grafana
   dashboards, so muscle memory transfers between terminal and GUI
 - **Visually distinct** — no two adjacent wait types share similar hues
-- **CPU\* is green** — the happy color. Active CPU work is what you want to see.
+- **CPU\* is green** — conventional color for sampled on-CPU or uninstrumented active work. `CPU*` means active with no reported wait event, not measured CPU execution.
 - **Lock is red** — danger. Lock contention is bad.
 - **IO is blue** — calm but notable. IO waits are normal under load.
 - **IdleTx is light yellow** — warning. Idle-in-transaction holds locks and blocks vacuum.
 
 ## Block characters
 
-In `ash.chart()`, each rank gets a distinct block character so the breakdown
-is visible even without color:
+In `ash.chart()`, ranks 1 through 3 use distinct block characters, rank 4 and above share `▒`, and `Other` uses `·`, so the main breakdown stays readable without color:
 
 | Rank | Character | Name |
 |---|---|---|
@@ -98,7 +97,7 @@ key/value text). The v1.x colored readers `top_waits` / `query_waits` /
 
 ## Comparison with other tools
 
-Color assignments vary across tools. CPU = green is the only universal convention.
+Color assignments vary across tools. Most fixed semantic palettes use green for CPU, while AWS Performance Insights assigns colors dynamically by rank.
 All hex codes below are from source code or pixel-sampled from published screenshots.
 
 ### PostgreSQL tools
@@ -168,7 +167,7 @@ from the interface). OEM 10g/11g hex codes from
 
 ### Notable patterns
 
-- **CPU = green** is universal — every tool uses some shade of green for CPU
+- **CPU = green** is standard across fixed semantic palettes; AWS Performance Insights assigns colors dynamically, so CPU usually receives green only when it ranks first
 - **IO**: pg_ash, PASH-Viewer, PostgresAI use blue (following Oracle User I/O);
   AWS PI uses orange; AlloyDB uses red
 - **Lock = red** is common (pg_ash, PASH-Viewer, PostgresAI) but not universal

@@ -70,8 +70,12 @@ and US-8 (machine load-report ingest) are cross-cutting or extension stories.
 - **Acceptance criteria:**
   1. One call returns one row per standard window.
   2. Each row exposes `avg_aas`, `peak_aas`, **and** `p99_aas`, so spike-vs-sustained is legible without a second query.
-  3. Works across full rollup retention: the wide windows (1h and up) answer from rollups — no raw dependency — while the narrow 1m/5m windows read raw (cheap and freshest at that size). Aggregate readers prefer `rollup_1m` for any >1h window it fully covers, so triage never pays raw-decode cost.
-  4. Meets the performance budget for a rollup read (see §6).
+  3. Works across full rollup retention: windows up to `1h` prefer `raw` when
+     retained (cheapest and freshest), while wider windows (`>1h`) prefer
+     `rollup_1m` when covered and fall back to `rollup_1h` past minute rollup
+     retention.
+  4. Keeps rollup reads lightweight without claiming a portable latency budget
+     (see §6).
 - **Primary API:** `ash.periods(until)`.
 - **Coverage:** 🟡 Partial. The API shape is implemented, but historical AAS
   assumes the current cadence applies to every retained row (issue #137).
@@ -80,13 +84,14 @@ and US-8 (machine load-report ingest) are cross-cutting or extension stories.
 
 > **As an** engineer investigating a past incident ("slow around 2am"),
 > **I want** a time series of AAS across a broad window with a peak per bucket,
-> **so that** I can pinpoint exactly when load spiked and select a precise window to drill into.
+> **so that** I can identify the retained bucket with the highest observed load and select a precise window to drill into.
 
 - **Trigger:** a vague time reference for a past problem.
 - **Acceptance criteria:**
   1. Returns one row per time bucket (bucket size configurable).
   2. Includes `peak_aas` per bucket (not just `avg_aas`), so short spikes are not averaged away; orderable by peak to surface the worst buckets.
-  3. Auto-selects rollup granularity by span — per-minute for short spans, per-hour for long spans — and reaches back across the relevant rollup retention.
+  3. Auto-selects the output bucket size by span and chooses the best retained
+     source (`raw`, `rollup_1m`, or `rollup_1h`) independently across retention.
   4. Marks buckets with no stored observation; sampled-idle and uncovered
      time remain indistinguishable until issue #137 persists cadence/coverage.
 - **Primary API:** `ash.timeline(since, until, bucket)`.
@@ -142,9 +147,9 @@ and US-8 (machine load-report ingest) are cross-cutting or extension stories.
 
 - **Trigger:** scheduled metric scrape, or an autonomous investigation prompt.
 - **Acceptance criteria:**
-  1. All readers return typed columns with no ASCII/presentation columns in the data path (any human rendering lives in a separate helper).
+  1. Data readers return typed columns (or `jsonb` for `report`) with no ASCII/presentation columns in the data path (human rendering lives in `chart` and `summary`).
   2. A documented, stable column contract (names + types) suitable for BI tools.
-  3. An explicit `source` (`raw` | `rollup`) and/or coverage indicator, plus discoverable retention metadata, so a caller can tell when a drill is unavailable for a given window.
+  3. An explicit `source` (`raw` | `rollup_1m` | `rollup_1h` | `rollup_1h_flat` | `none`) and/or coverage indicator, plus discoverable retention metadata, so a caller can tell when a drill is unavailable for a given window.
   4. Self-describing catalog comments (`obj_description`) covering the term, the columns, and the recommended next call.
   5. Callable by the least-privilege reader role, and degrades gracefully when pg_stat_statements is absent.
 - **Primary API:** cross-cutting across the whole family.
@@ -162,8 +167,9 @@ and US-8 (machine load-report ingest) are cross-cutting or extension stories.
   `take_sample`, `rotate`, `rollup_*`, `rebuild_partitions`,
   `set_debug_logging`, `uninstall`, `grant_reader`, `revoke_reader`) — carries an
   `obj_description` comment. One lookup orients the caller:
-  `select obj_description('ash'::regnamespace)`, then
-  `select obj_description('ash.<name>(<argtypes>)'::regprocedure)` per function.
+  `select obj_description('ash'::regnamespace)`, then query `pg_proc` for the
+  `ash` schema (for example `\df+ ash.*` in psql or `select oid::regprocedure,
+  obj_description(oid, 'pg_proc') from pg_proc where pronamespace = 'ash'::regnamespace`).
 
 ### US-6 — Capacity & trend
 
@@ -173,7 +179,7 @@ and US-8 (machine load-report ingest) are cross-cutting or extension stories.
 
 - **Trigger:** periodic capacity review.
 - **Acceptance criteria:**
-  1. Long-window timeline (weeks) reads `rollup_1h` efficiently.
+  1. Long-window timeline reads `rollup_1m` while covered (30 days by default) and `rollup_1h` beyond minute-rollup retention.
   2. Per-bucket `peak_aas` (and ideally `p99_aas`) preserved at hour/day grain.
   3. Works to the limit of `rollup_1h` retention and signals that horizon.
 - **Primary API:** `ash.timeline` over long spans.
@@ -202,15 +208,15 @@ and US-8 (machine load-report ingest) are cross-cutting or extension stories.
 ### US-8 — Machine load-report ingest
 
 > **As an** external monitoring / health-assessment platform,
-> **I want** one call that returns a complete load report — per-wait-class avg, worst-1-minute, p99, p99.9 AAS plus top wait events and top query ids per extreme window — as a single JSON document,
+> **I want** one call that returns a machine-readable load report — per-wait-class avg, worst-1-minute, p99, p99.9 AAS plus top wait events and optional raw-backed top query ids per extreme window — as a single JSON document,
 > **so that** a lightweight collector can ingest pg_ash as a data source with one query per period, with pg_ash being the only thing installed on the target database.
 
 - **Trigger:** periodic collection (per assessment run or scheduled).
 - **Acceptance criteria:**
-  1. One call returns a single `jsonb` matching the documented payload contract exactly: `aas_avg` / `aas_worst1m` / `aas_p99` / `aas_p999` keyed by `total, cpu, io, ipc, lock, lwlock`; `top_events_*` (no `cpu`/`total` keys, entries `"Event(aas)"`); `top_queryids_*` (int64-safe string entries).
-  2. `total` = cpu+io+ipc+lock+lwlock; `Activity`/`Client`/`Timeout` excluded (not real load).
-  3. All series at 1-minute resolution, zero-filled.
-  4. The payload carries raw AAS only — scoring/normalization (e.g. against vCPUs) is the consumer's job; a caller-supplied `vcpus` is echoed, never used.
+  1. One call returns a single `jsonb` matching the documented payload contract: `aas_avg` / `aas_worst1m` / `aas_p99` / `aas_p999` keyed by `total, cpu, io, ipc, lock, lwlock, buffer` (with `buffer` added for PostgreSQL 19); `top_events_*` (no `cpu`/`total` keys, entries `"Event(aas)"`); `top_queryids_*` (int64-safe string entries).
+  2. `total` = `cpu + io + ipc + lock + lwlock + buffer`; other classes (`Activity`, `Client`, `Timeout`, `Extension`, `BufferPin`, `IdleTx`) are excluded by report scope and remain queryable via `top('wait_event_type')`.
+  3. Base series use 1-minute `rollup_1m` resolution, zero-filled across activity-bearing timestamps (minutes with no stored activity do not enter the series).
+  4. The payload carries unscored AAS only — scoring/normalization (e.g. against vCPUs) is the consumer's job; a caller-supplied `vcpus` is echoed, never used.
   5. Degrades honestly: `top_queryids_*` omitted when the needed raw samples
      are gone; `null` when the window has no activity-bearing rollup row;
      callable by `grant_reader`.
@@ -233,8 +239,8 @@ and US-8 (machine load-report ingest) are cross-cutting or extension stories.
 | US-7 Before/after | `compare` | 🟡 | Cross-cadence comparisons rescale history (#137) |
 | US-8 Load report | `report` | 🟡 | `minutes_with_data` derives from stored activity (#137) |
 
-Coverage above is **by design** ([AAS_API.md](AAS_API.md)); implementation
-tracks in the 2.0 branch.
+Coverage above describes shipped 2.0 behavior at this revision ([AAS_API.md](AAS_API.md));
+the remaining cadence and coverage gap is tracked by issue #137.
 
 ## 6. Cross-cutting (non-functional) requirements
 
@@ -256,7 +262,7 @@ These apply to every story above.
 - **Naming.** Function and column names use full domain terms — no abbreviations in user-facing names. Drill dimensions and filters spell out `wait_event_type` / `wait_event` / `query_id` / `database`, as the `dimension` values and parameter names of `top`. The on-CPU class is spelled `CPU*` — the asterisk marks "on CPU *or* uninstrumented wait" and must not be dropped.
 - **Dual audience.** Data functions are typed and presentation-free; ASCII bars/charts live only in dedicated rendering helpers.
 - **Privileges & degradation.** Every reader is callable by the `grant_reader` role and degrades gracefully without pg_stat_statements (show `query_id`, NULL `query_text`) and without pg_cron.
-- **Performance budgets.** Align with [SPEC.md §6](SPEC.md): rollup-backed reads target sub-100ms for a 1-day window; raw-backed leaf reads (US-4) stay within the budget for a 1-hour window on a 1-day partition.
+- **Performance expectations.** No portable 2.0 latency budget is claimed here; benchmark rollup and raw-drill queries on the target workload and data volume.
 
 ## 7. Out of scope (for now)
 

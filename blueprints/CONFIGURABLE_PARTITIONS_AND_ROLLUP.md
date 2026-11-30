@@ -1,5 +1,7 @@
 # Configurable N-partitions + Rollup tables
 
+> **Historical specification (v1.4/v1.5 era).** Archived design spec for configurable partitions and rollups. Several examples here predate 2.0 hardening: `ash.rebuild_partitions(N, 'yes')` requires the `'yes'` confirmation token, `rotation_period` requires whole days (`>= 1 day`), `rollup_1m_retention_days` must cover retained raw partitions, `rollup_min_backend_seconds` thresholds stored query appearances rather than elapsed runtime, 1.x readers were replaced by the 2.0 AAS API, and early latency estimates are not portable guarantees. See [docs/REFERENCE.md](../docs/REFERENCE.md) for current 2.0 behavior.
+
 - **Spec version**: 0.6 (2026-04-06)
 - **Target**: pg_ash v1.5
 - **Status**: Reviewed — ready for implementation

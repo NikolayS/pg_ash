@@ -1,5 +1,7 @@
 # Storage Brainstorm
 
+> **Historical design notebook (v1.0 era).** Early format exploration on Postgres 17. Shipped `ash.sample.data` uses `integer[]` (not `smallint[]`); byte counts and daily storage projections below are exploratory v1.0 notes, not 2.0 sizing guidance.
+
 Design exploration for pg_ash sample row format. All benchmarks run on Postgres 17,
 8,640 samples (1 day at 10s), 50 active + idle-in-transaction backends per sample,
 15 distinct wait events.

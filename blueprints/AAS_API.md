@@ -5,9 +5,10 @@ of v1.x and the intermediate `aas_*` drafts (PR #106, PR #112 first iteration).
 Design discussion: issue #113. User stories: [AAS_USER_STORIES.md](AAS_USER_STORIES.md).
 
 **2.0 is a breaking release.** The reader API is redesigned; v1.x readers are
-removed (see §8). Sampling, storage, rollups, and admin/lifecycle functions
-(`take_sample`, `rotate`, `rollup_*`, `start`/`stop`, `status`,
-`grant_reader`/`revoke_reader`, `uninstall`) are unchanged.
+removed (see §8). Parameter names across surviving functions also dropped the
+`p_` prefix, and 2.0 changes cadence guards, rollup return semantics, optional
+unlogged raw storage, primary-only replica guards, `CALL`-able maintenance
+procedures, and lifecycle ownership rules (see [docs/REFERENCE.md](../docs/REFERENCE.md)).
 
 > **2.0 cadence and coverage limitation.** Sampling cadence and successful
 > idle ticks are not persisted. Every AAS reader weights historical
@@ -19,18 +20,21 @@ removed (see §8). Sampling, storage, rollups, and admin/lifecycle functions
 > independently. At intervals greater than one minute, the full tick weight
 > lands in one minute, so minute extrema can exceed observed concurrency.
 > Persisted cadence and heartbeats are tracked in issue #137.
-> `ash.timeline()` now calls these buckets “no stored observation”; its
-> corrected grain semantics do not make idle time distinguishable from an
-> outage.
+> The `ash.timeline()` catalog comment describes these buckets as “no stored
+> observation”; the function returns `NULL` AAS and does not make idle time
+> distinguishable from an outage.
 
 ---
 
 ## 1. Principles
 
-1. **AAS is the only load unit.** Every reader reports `avg_aas`, `peak_aas`,
-   `p99_aas` (numeric, in average-active-sessions), with `backend_seconds` as
-   a secondary absolute column. The v1.x units `samples` and bare
-   `backend_seconds`-as-primary disappear.
+1. **AAS is the only load unit.** Aggregate data readers report `avg_aas`,
+   `peak_aas`, and `p99_aas` (numeric, in average active sessions). `aas` and
+   `top` also include `backend_seconds` as a secondary absolute column;
+   `periods` and `timeline` omit `backend_seconds`; `compare` returns paired
+   per-window AAS columns; `samples` returns decoded raw rows; `report` returns
+   JSONB; `chart` and `summary` are human render helpers. The v1.x units
+   `samples` and bare `backend_seconds`-as-primary disappear.
 2. **One time convention.** Reader windows are `[since, until)`. With only
    `until`, `since` defaults to `until - interval '1 hour'`; with neither bound,
    the default is the last hour (`report` alone defaults to the last day).
@@ -296,7 +300,8 @@ pct_1 numeric, pct_2 numeric)`
   `ash.status()`. The same representation can also result from sampled idle
   time or a sampler outage. This is consistent across both modes: the overall
   row and every per-dimension row. Within a window with recorded activity, an
-  absent key is a true zero relative to that activity.
+  absent key is represented as zero relative to that recorded activity (not
+  proof of continuous sampling or true inactivity).
 - **Grain visibility.** `source_1` / `source_2`, effective bounds, and
   `effective_bucket_1` / `_2` are constant per window. If the two retained
   read grains differ, both peak values and both p99 values are NULL as
@@ -336,8 +341,9 @@ lowercase key `cpu` (§4), and its docs carry the same caveat.
 For `report` (and documented for all readers):
 
 - **Classes:** `cpu` = `CPU*`, `io` = `IO`, `ipc` = `IPC`, `lock` = `Lock`,
-  `lwlock` = `LWLock`.
-- **`total` combines the five classes** (`cpu + io + ipc + lock + lwlock`).
+  `lwlock` = `LWLock`, `buffer` = `Buffer` (native PostgreSQL 19 wait class;
+  `0.00` / `[]` on PostgreSQL 14–18).
+- **`total` combines those selected classes** (`cpu + io + ipc + lock + lwlock + buffer`).
   For an **average** this is unambiguous — the sum of per-class averages
   equals the average of the summed series — so `aas_avg.total` is that sum.
   For an **extreme** (`aas_worst1m` / `aas_p99` / `aas_p999`) the sum of each
@@ -345,10 +351,9 @@ For `report` (and documented for all readers):
   occurred; instead `total` is the extreme of the **summed per-minute series**
   (its own worst minute / percentile). This matches how `top_queryids_*.total`
   is computed and how downstream consumers derive a total-load series.
-  `Activity`, `Client`, `Timeout`, `Extension`, `BufferPin` are *excluded from
-  `total`* (idle internal workers, client waits, and timeout artifacts are not
-  real load) but still visible in `top('wait_event_type')`, which reports every
-  recorded type.
+  `Activity`, `Client`, `Timeout`, `Extension`, `BufferPin`, and `IdleTx` are
+  *excluded from `total`* by report scope, but remain queryable through
+  `top('wait_event_type')`, which reports every recorded type.
 
 ## 4. `ash.report` — machine-readable load report (JSON)
 
@@ -388,7 +393,7 @@ Shape produced:
   "coverage": {
     "from": "2026-07-04T00:00:00+00:00",
     "to":   "2026-07-05T00:00:00+00:00",
-    "source": "rollup_1m",              // report reads rollup_1m only; coverage.source is always this
+    "source": "rollup_1m",              // base metrics and top_events_* read rollup_1m; top_queryids_* read raw samples when retained
     "minutes_expected": 1440,
     "minutes_with_data": 1438,
     "raw_retention_start": "2026-07-04T18:11:00+00:00"
@@ -412,7 +417,7 @@ optional `top_queryids_*` keys for attribution.
 
 **Boundary:** pg_ash is **only the data source**. Consumer-side scoring —
 thresholds, health zoning, normalization against vCPU counts, display labels,
-ingestion pipelines — is entirely the consumer's concern. pg_ash emits raw
+ingestion pipelines — is entirely the consumer's concern. pg_ash emits unscored
 AAS numbers in the payload shape above and knows nothing about how they are
 scored. This payload contract is frozen per 2.0 minor line: keys are only
 ever added, never renamed or removed.
@@ -449,7 +454,8 @@ Semantics:
   branch on it, not on key absence.
 - `coverage` (always present): `{from, to, source, minutes_expected,
   minutes_with_data, raw_retention_start}`. `source` is always `rollup_1m`
-  (report is exclusively rollup-backed at 1-minute resolution).
+  (base metrics and `top_events_*` read `rollup_1m` at 1-minute resolution;
+  optional `top_queryids_*` read retained raw samples).
   `minutes_with_data` counts activity-bearing rollup timestamps, not successful
   sampler ticks.
   `raw_retention_start` is the minute-aligned planning/loss boundary; it can
@@ -540,9 +546,8 @@ Unchanged from [AAS_USER_STORIES.md §6](AAS_USER_STORIES.md) except:
   → `query_id`, …). Positional calls are unaffected; only callers passing
   named arguments need to update. This is a breaking change for v1.x named-arg
   callers.
-- **Performance budgets:** rollup-backed reads (including `report`) < 100 ms
-  for a 1-day window; raw-backed US-4 leaf drills over 1 hour < 1 s on a
-  default-config instance.
+- **Performance expectations:** No portable 2.0 latency guarantee is claimed;
+  measure rollup and raw-drill read latency on the target workload and volume.
 
 ## 8. Removed in 2.0
 

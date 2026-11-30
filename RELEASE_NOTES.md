@@ -119,8 +119,17 @@ been replaced by the AAS-oriented 2.0 API:
 ## 2.0 highlights
 
 - **AAS-first readers.** `periods`, `aas`, `timeline`, `top`, `compare`,
-  `samples`, `report`, `chart`, and `summary` use consistent named filters and
-  report whether data came from raw samples, 1-minute rollups, or 1-hour rollups.
+  `samples`, `report`, `chart`, and `summary` share named filters where
+  supported and disclose data provenance (`source` columns on `periods`/`aas`/
+  `timeline`/`top`, `source_1`/`source_2` on `compare`, `coverage.source` in
+  `report`, headline/drill metrics in `summary`, a widening `NOTICE` on
+  `chart`, and raw-only semantics on `samples`).
+- **Rollup and retention honesty.** Partial-hour dimensional reads against
+  `rollup_1h` reject misaligned windows instead of fabricating AAS (`rollup_1h_flat`
+  flags degraded hour grain), compacted query rollups preserve a `NULL` residual
+  rather than presenting top-N rows as an exact total, `raw_retention_start`
+  ignores the excluded physical ring slot, and rotation/retention geometry is
+  enforced against conflicting `rollup_1m_retention_days`.
 - **Machine-readable report.** `ash.report()` returns a stable JSONB payload for
   incident automation, dashboards, and AI/database copilots. The 2.0 minor line
   may add keys (such as `buffer` for PostgreSQL 19), but existing keys are not
@@ -255,7 +264,7 @@ been replaced by the AAS-oriented 2.0 API:
 ## Retired tooling
 
 - **The unmaintained pre-2.0 benchmark suite has been removed.** Several
-  entrypoints referenced a 1.0 installer path absent from the 2.0 tree, queried
+  entrypoints referenced the nonexistent `sql/ash--1.0.sql` path, queried
   obsolete storage objects and readers absent from 2.0, and could report
   completion after SQL errors. No maintained 2.0 performance harness replaces
   it yet; validate capacity and WAL on the target workload. (issue #139)
@@ -278,6 +287,11 @@ that can intentionally hold pg_ash advisory locks. See
 [SECURITY.md](SECURITY.md#advisory-lock-squat-dos).
 
 ---
+
+> **Historical release notes (1.x line).** Sections below describe tagged 1.x
+> releases at their publication time. The 1.x reader functions and paths they
+> name were replaced in 2.0; check out the corresponding `v1.x` tag if you need
+> a historical README or installer.
 
 # pg_ash 1.5 release notes
 
@@ -416,11 +430,11 @@ Three new bigint columns on `ash.config`, all surfaced by `ash.status()`:
 
 ## Demo
 
-README's hero visual is a [short animated GIF](demos/) of pg_ash investigating a row-lock spike on Postgres 18. Reproducible via `make -C demos record`. Human-paced typing, colored bar charts, vanilla psql in tmux. ([PR #64](https://github.com/NikolayS/pg_ash/pull/64), [PR #68](https://github.com/NikolayS/pg_ash/pull/68))
+The v1.4 README used a [short animated GIF](demos/) of pg_ash investigating a row-lock spike on Postgres 18. The harness remains reproducible in `demos/` (now via `make -C demos all` / `demo`), and the 2.0 README embeds the updated 2.0 animation. ([PR #64](https://github.com/NikolayS/pg_ash/pull/64), [PR #68](https://github.com/NikolayS/pg_ash/pull/68))
 
 ## Functions
 
-This release adds a substantial number of functions; the README's Function reference table is the canonical list. Highlights:
+This release added a substantial number of functions; see the README at tag `v1.4` for the canonical v1.4 function table. Highlights:
 
 | New function | Purpose |
 |---|---|
@@ -448,7 +462,7 @@ This release adds a substantial number of functions; the README's Function refer
 
 ### New: set_debug_logging()
 
-`ash.set_debug_logging(true)` enables per-session `RAISE LOG` in `take_sample()` — each sampled backend emits a log line with pid, state, wait event, backend type, and query_id. Useful for diagnosing connection pooler behavior. Goes to server log only, independent of `client_min_messages`. (#8, refs #4)
+`ash.set_debug_logging(true)` enables installation-wide sampler `RAISE LOG` output for subsequent `take_sample()` calls — each sampled backend emits a log line with pid, state, wait event, backend type, and query_id. Useful for diagnosing connection pooler behavior. Goes to server log only, independent of `client_min_messages`. (#8, refs #4)
 
 ### New: pgss-dependent functions fail fast
 
@@ -486,9 +500,9 @@ PG18 added to standard test matrix (dropped pgxn-tools workaround). `pg_stat_sta
 
 | Function | Description |
 |---|---|
-| `set_debug_logging(bool)` | **New** — enable/disable per-session RAISE LOG in take_sample() |
+| `set_debug_logging(bool)` | **New** — enable/disable installation-wide sampler `RAISE LOG` output in `take_sample()` |
 
-All other functions unchanged from 1.2. See README for the full reference.
+All other functions unchanged from 1.2. See the README at tag `v1.3` for the full v1.3 reference.
 
 ---
 
@@ -500,10 +514,10 @@ All other functions unchanged from 1.2. See README for the full reference.
 
 ### New: event_queries
 
-`event_queries()` and `event_queries_at()` — find which queries are responsible for a specific wait event. Flexible matching: `'Lock:tuple'` (exact event), `'IO'` (all events of a type), or `'CPU*'` (synthetic). Includes bar column.
+`event_queries()` and `event_queries_at()` — find queries observed in a specific wait event. Flexible matching: `'Lock:tuple'` (exact event), `'IO'` (all events of a type), or `'CPU*'` (synthetic). Includes bar column.
 
 ```sql
--- which queries are causing Lock:tuple?
+-- which queries were observed in Lock:tuple?
 select * from ash.event_queries('Lock:tuple', '1 hour');
 
 -- all IO-related queries in a time window
@@ -594,7 +608,7 @@ Both `event_queries()` and `event_queries_at()` would crash on Postgres instance
 | `start(interval)` | **Enhanced** — statement_timeout in cron command |
 | `status()` | **Enhanced** — shows version, color state |
 
-All other functions unchanged from 1.1. See README for the full reference.
+All other functions unchanged from 1.1. See the README at tag `v1.2` for the full v1.2 reference.
 
 ---
 
@@ -631,7 +645,7 @@ Version check now uses `string_to_array()::int[]` comparison instead of lexicogr
 
 Minimum valid encoded array is 3 elements (`[-wid, count, qid]`), not 2. The CHECK constraint and sampler guard now enforce `array_length >= 3`.
 
-### Improved: 100% test coverage
+### Improved: direct function coverage
 
 CI expanded from 16 assertions to 151. All 32 functions are directly tested across Postgres 14–18.
 
@@ -645,7 +659,7 @@ CI expanded from 16 assertions to 151. All 32 functions are directly tested acro
 | `top_waits(interval, limit, width)` | Top wait events with bar chart (was without `width` in 1.0) |
 | `top_waits_at(start, end, limit, width)` | Absolute-time variant with bar chart |
 
-All other functions unchanged from 1.0. See README for the full reference.
+All other functions unchanged from 1.0. See the README at tag `v1.1` for the full v1.1 reference.
 
 ---
 
@@ -666,7 +680,7 @@ Key design decisions:
 - **Skytools PGQ-style 3-partition ring buffer** — TRUNCATE-based rotation, zero bloat, zero vacuum overhead on sample data
 - **Partitioned query_map** — three per-partition dictionary tables that TRUNCATE in lockstep with sample partitions, eliminating all GC logic
 - **Encoded integer arrays** — wait events and query IDs packed into `integer[]` columns (~106 bytes per row for 6 active backends), with TOAST LZ4 compression
-- **Inline SQL decode** — reader functions use `generate_subscripts` and array subscript access instead of plpgsql loops, achieving ~30 ms response times on 1-hour windows
+- **Inline SQL decode** — reader functions use `generate_subscripts` and array subscript access instead of plpgsql loops, which the retired v1.0 harness measured at roughly 30 ms on its one-hour fixture
 - **Per-function `set jit = off`** — prevents 10x overhead from JIT compilation on OLTP servers without affecting other workloads
 
 ## Reader functions
@@ -756,7 +770,7 @@ select * from ash.samples('10 minutes', 20);
 
 ## Storage characteristics
 
-Measured with representative workloads (see [benchmarks](https://github.com/NikolayS/pg_ash/issues/1)):
+Historical v1.0 measurements from the now-retired harness — not 2.0 sizing or WAL guidance (see [issue #1](https://github.com/NikolayS/pg_ash/issues/1)):
 
 - **Row size:** ~106 bytes for 6 active backends (measured with `pg_column_size`)
 - **Daily storage:** ~30 MiB for typical workloads at 1-second sampling
@@ -790,7 +804,7 @@ Negative values are wait event dictionary IDs (markers), followed by a backend c
 All objects live in the `ash` schema:
 
 - `ash.config` — singleton configuration table
-- `ash.wait_event_map` — wait event dictionary (~600 entries max)
+- `ash.wait_event_map` — wait event dictionary; seed size varies by PostgreSQL release and current releases hard-cap it at 32,000 rows
 - `ash.query_map_0`, `query_map_1`, `query_map_2` — per-partition query ID dictionaries
 - `ash.query_map_all` — unified view (planner eliminates non-matching partitions)
 - `ash.sample` — partitioned sample table (3 partitions, ring buffer)

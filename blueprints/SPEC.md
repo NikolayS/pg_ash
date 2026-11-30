@@ -1,5 +1,7 @@
 # pg_ash — Active Session History for Postgres
 
+> **Historical design spec (v1.0 era).** This document captures the original v1.0 design and early latency/storage goals. In 2.0, `pg_cron` is optional, `compute_query_id` may be `on` or `auto` (with a preloaded module such as `pg_stat_statements`), the 1.x readers listed here were replaced by the 2.0 AAS reader surface, and no portable latency guarantee is claimed. See [docs/REFERENCE.md](../docs/REFERENCE.md) for current behavior.
+
 ## 1. Goal
 
 Provide lightweight, always-on wait event history for Postgres — the equivalent of Oracle's ASH (Active Session History) — using only pure SQL and `pg_cron`. No C extensions, no `shared_preload_libraries` changes, no external agents.
