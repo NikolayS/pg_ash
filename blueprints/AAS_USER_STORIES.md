@@ -262,7 +262,7 @@ These apply to every story above.
 - **Naming.** Function and column names use full domain terms — no abbreviations in user-facing names. Drill dimensions and filters spell out `wait_event_type` / `wait_event` / `query_id` / `database`, as the `dimension` values and parameter names of `top`. The on-CPU class is spelled `CPU*` — the asterisk marks "on CPU *or* uninstrumented wait" and must not be dropped.
 - **Dual audience.** Data functions are typed and presentation-free; ASCII bars/charts live only in dedicated rendering helpers.
 - **Privileges & degradation.** Every reader is callable by the `grant_reader` role and degrades gracefully without pg_stat_statements (show `query_id`, NULL `query_text`) and without pg_cron.
-- **Performance expectations.** No portable 2.0 latency budget is claimed here; benchmark rollup and raw-drill queries on the target workload and data volume.
+- **Performance expectations.** This document does not claim a portable 2.0 latency budget. Benchmark rollup and raw-drill queries on the target workload and data volume.
 
 ## 7. Out of scope (for now)
 

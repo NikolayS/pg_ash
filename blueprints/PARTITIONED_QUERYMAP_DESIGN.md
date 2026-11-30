@@ -1,6 +1,6 @@
 # Partitioned query_map design
 
-> **Historical design note (v1.0/v1.4 era).** Archived design rationale for per-partition `query_map` tables. Note that rollup query pruning (`rollup_min_backend_seconds` in shipped versions) thresholds stored query appearances (weighted by `sample_interval`), not query execution duration. See [docs/REFERENCE.md](../docs/REFERENCE.md) for current 2.0 behavior.
+> **Historical design note (v1.0/v1.4 era).** This note records the design rationale for per-partition `query_map` tables. In shipped versions, `rollup_min_backend_seconds` compares raw sampled appearances per minute (`count(*)`), not query execution duration; one appearance equals one backend-second only at the default 1-second interval. See [docs/REFERENCE.md](../docs/REFERENCE.md) for current 2.0 behavior.
 
 ## Problem
 

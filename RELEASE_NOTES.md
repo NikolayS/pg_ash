@@ -120,16 +120,18 @@ been replaced by the AAS-oriented 2.0 API:
 
 - **AAS-first readers.** `periods`, `aas`, `timeline`, `top`, `compare`,
   `samples`, `report`, `chart`, and `summary` share named filters where
-  supported and disclose data provenance (`source` columns on `periods`/`aas`/
-  `timeline`/`top`, `source_1`/`source_2` on `compare`, `coverage.source` in
-  `report`, headline/drill metrics in `summary`, a widening `NOTICE` on
-  `chart`, and raw-only semantics on `samples`).
-- **Rollup and retention honesty.** Partial-hour dimensional reads against
-  `rollup_1h` reject misaligned windows instead of fabricating AAS (`rollup_1h_flat`
-  flags degraded hour grain), compacted query rollups preserve a `NULL` residual
-  rather than presenting top-N rows as an exact total, `raw_retention_start`
-  ignores the excluded physical ring slot, and rotation/retention geometry is
-  enforced against conflicting `rollup_1m_retention_days`.
+  supported. Each reader discloses data provenance: `source` on `periods`,
+  `aas`, `timeline`, and `top`; `source_1` and `source_2` on `compare`;
+  `coverage.source` in `report`; headline and drill metrics in `summary`; a
+  widening `NOTICE` on `chart`; and raw-only rows in `samples`.
+- **Rollup and retention honesty.** Hour-grain `rollup_1h` reads widen partial
+  windows outward to complete UTC hours, disclose effective bounds, and return
+  `NULL` for sub-hour extrema. Minute-capable `rollup_1h` plans report
+  `rollup_1h_flat` when legacy or incomplete `minute_counts` force hour grain.
+  Compacted rollup query breakdowns include a `NULL` residual instead of
+  claiming an exact total. `raw_retention_start` ignores the excluded ring
+  slot, and config checks enforce `rollup_1m_retention_days` against retained
+  raw partitions.
 - **Machine-readable report.** `ash.report()` returns a stable JSONB payload for
   incident automation, dashboards, and AI/database copilots. The 2.0 minor line
   may add keys (such as `buffer` for PostgreSQL 19), but existing keys are not

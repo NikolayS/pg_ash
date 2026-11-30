@@ -379,14 +379,14 @@ Shape produced:
 {
   "vcpus": 96,                          // only when vcpus given
   "cluster_name": "main",               // current_setting('cluster_name'), omitted if empty
-  "aas_avg":     {"total": N, "cpu": N, "io": N, "ipc": N, "lock": N, "lwlock": N},
-  "aas_worst1m": {"total": N, "cpu": N, "io": N, "ipc": N, "lock": N, "lwlock": N},
-  "aas_p99":     {"total": N, "cpu": N, "io": N, "ipc": N, "lock": N, "lwlock": N},
-  "aas_p999":    {"total": N, "cpu": N, "io": N, "ipc": N, "lock": N, "lwlock": N},
-  "top_events_worst1m": {"io": ["DataFileRead(89.0)", "…"], "ipc": [], "lock": [], "lwlock": []},
-  "top_events_p99":     {"io": [], "ipc": [], "lock": [], "lwlock": []},
-  "top_events_p999":    {"io": [], "ipc": [], "lock": [], "lwlock": []},
-  "top_queryids_worst1m": {"total": ["123456789(12.3)", "…"], "io": [], "ipc": [], "lock": [], "lwlock": []},
+  "aas_avg":     {"total": N, "cpu": N, "io": N, "ipc": N, "lock": N, "lwlock": N, "buffer": N},
+  "aas_worst1m": {"total": N, "cpu": N, "io": N, "ipc": N, "lock": N, "lwlock": N, "buffer": N},
+  "aas_p99":     {"total": N, "cpu": N, "io": N, "ipc": N, "lock": N, "lwlock": N, "buffer": N},
+  "aas_p999":    {"total": N, "cpu": N, "io": N, "ipc": N, "lock": N, "lwlock": N, "buffer": N},
+  "top_events_worst1m": {"io": ["DataFileRead(89.0)", "…"], "ipc": [], "lock": [], "lwlock": [], "buffer": []},
+  "top_events_p99":     {"io": [], "ipc": [], "lock": [], "lwlock": [], "buffer": []},
+  "top_events_p999":    {"io": [], "ipc": [], "lock": [], "lwlock": [], "buffer": []},
+  "top_queryids_worst1m": {"total": ["123456789(12.3)", "…"], "io": [], "ipc": [], "lock": [], "lwlock": [], "buffer": []},
   "top_queryids_p99":     {"…": []},
   "top_queryids_p999":    {"…": []},
   "top_queryids_available": true,       // ALWAYS present — branch on this, not on key absence
@@ -441,8 +441,8 @@ Semantics:
   `"<event>(<aas>)"`, AAS rounded to 1 decimal. **No `cpu` key** (`CPU*` has
   no per-event breakdown by definition) and **no `total` key**.
 - `top_queryids_*`: same windows, entries `"<query_id>(<aas>)"` with
-  `query_id` rendered as text (int64-safe). Keys: `total` + the four
-  non-cpu classes. Requires the event↔query tie → **raw samples**, and
+  `query_id` rendered as text (int64-safe). Keys: `total` + the five
+  non-cpu classes (`io`, `ipc`, `lock`, `lwlock`, `buffer`). Requires the event↔query tie → **raw samples**, and
   attribution is now decided **per extreme minute**, not by the window start: a
   `top_queryids` key appears when raw samples still cover **that class's**
   worst / percentile minute(s), *even if the window start predates raw
@@ -546,8 +546,9 @@ Unchanged from [AAS_USER_STORIES.md §6](AAS_USER_STORIES.md) except:
   → `query_id`, …). Positional calls are unaffected; only callers passing
   named arguments need to update. This is a breaking change for v1.x named-arg
   callers.
-- **Performance expectations:** No portable 2.0 latency guarantee is claimed;
-  measure rollup and raw-drill read latency on the target workload and volume.
+- **Performance expectations:** This blueprint does not guarantee a portable
+  2.0 latency budget. Measure rollup and raw-drill read latency on the target
+  workload and data volume.
 
 ## 8. Removed in 2.0
 

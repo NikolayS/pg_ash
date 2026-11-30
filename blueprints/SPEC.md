@@ -1,6 +1,6 @@
 # pg_ash — Active Session History for Postgres
 
-> **Historical design spec (v1.0 era).** This document captures the original v1.0 design and early latency/storage goals. In 2.0, `pg_cron` is optional, `compute_query_id` may be `on` or `auto` (with a preloaded module such as `pg_stat_statements`), the 1.x readers listed here were replaced by the 2.0 AAS reader surface, and no portable latency guarantee is claimed. See [docs/REFERENCE.md](../docs/REFERENCE.md) for current behavior.
+> **Historical design spec (v1.0 era).** This document captures the original v1.0 design and early latency goals. In 2.0, `pg_cron` is optional, and `compute_query_id` can be `on` or `auto` when a preloaded module such as `pg_stat_statements` enables query IDs. Shipped 2.0 replaces the 1.x readers below with the AAS reader surface and makes no portable latency guarantee. See [docs/REFERENCE.md](../docs/REFERENCE.md) for current behavior.
 
 ## 1. Goal
 

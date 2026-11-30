@@ -449,16 +449,16 @@ select ash.report(since => '2026-07-04 00:00', until => '2026-07-05 00:00');
 ```
 ```json
 {
-  "aas_avg":     {"total": 3.2, "cpu": 1.8, "io": 0.9, "ipc": 0.2, "lock": 0.2, "lwlock": 0.1},
-  "aas_worst1m": {"total": 41.0, "cpu": 6.0, "io": 31.0, "ipc": 1.0, "lock": 12.0, "lwlock": 3.0},
-  "aas_p99":     {"total": 12.7, "cpu": 4.1, "io": 6.2, "ipc": 0.8, "lock": 2.3, "lwlock": 0.9},
-  "aas_p999":    {"total": 38.5, "cpu": 5.8, "io": 28.9, "ipc": 1.0, "lock": 10.4, "lwlock": 2.7},
-  "top_events_worst1m":   {"io": ["DataFileRead(29.8)", "DataFileWrite(1.1)"], "ipc": ["WalSyncMethodAssign(0.4)"], "lock": ["transactionid(9.7)"], "lwlock": ["WALWrite(1.9)"]},
-  "top_events_p99":       {"io": ["DataFileRead(5.1)"], "ipc": [], "lock": ["transactionid(1.4)"], "lwlock": []},
-  "top_events_p999":      {"io": ["DataFileRead(27.0)"], "ipc": [], "lock": ["transactionid(8.8)"], "lwlock": ["WALWrite(1.6)"]},
-  "top_queryids_worst1m": {"total": ["8231004856741017(28.4)"], "io": ["8231004856741017(26.1)"], "ipc": [], "lock": ["-882290014352918(8.9)"], "lwlock": []},
-  "top_queryids_p99":     {"total": ["8231004856741017(4.9)"], "io": ["8231004856741017(4.4)"], "ipc": [], "lock": [], "lwlock": []},
-  "top_queryids_p999":    {"total": ["8231004856741017(24.7)"], "io": ["8231004856741017(23.0)"], "ipc": [], "lock": ["-882290014352918(8.1)"], "lwlock": []},
+  "aas_avg":     {"total": 3.2, "cpu": 1.8, "io": 0.9, "ipc": 0.2, "lock": 0.2, "lwlock": 0.1, "buffer": 0.0},
+  "aas_worst1m": {"total": 41.0, "cpu": 6.0, "io": 31.0, "ipc": 1.0, "lock": 12.0, "lwlock": 3.0, "buffer": 0.0},
+  "aas_p99":     {"total": 12.7, "cpu": 4.1, "io": 6.2, "ipc": 0.8, "lock": 2.3, "lwlock": 0.9, "buffer": 0.0},
+  "aas_p999":    {"total": 38.5, "cpu": 5.8, "io": 28.9, "ipc": 1.0, "lock": 10.4, "lwlock": 2.7, "buffer": 0.0},
+  "top_events_worst1m":   {"io": ["DataFileRead(29.8)", "DataFileWrite(1.1)"], "ipc": ["WalSyncMethodAssign(0.4)"], "lock": ["transactionid(9.7)"], "lwlock": ["WALWrite(1.9)"], "buffer": []},
+  "top_events_p99":       {"io": ["DataFileRead(5.1)"], "ipc": [], "lock": ["transactionid(1.4)"], "lwlock": [], "buffer": []},
+  "top_events_p999":      {"io": ["DataFileRead(27.0)"], "ipc": [], "lock": ["transactionid(8.8)"], "lwlock": ["WALWrite(1.6)"], "buffer": []},
+  "top_queryids_worst1m": {"total": ["8231004856741017(28.4)"], "io": ["8231004856741017(26.1)"], "ipc": [], "lock": ["-882290014352918(8.9)"], "lwlock": [], "buffer": []},
+  "top_queryids_p99":     {"total": ["8231004856741017(4.9)"], "io": ["8231004856741017(4.4)"], "ipc": [], "lock": [], "lwlock": [], "buffer": []},
+  "top_queryids_p999":    {"total": ["8231004856741017(24.7)"], "io": ["8231004856741017(23.0)"], "ipc": [], "lock": ["-882290014352918(8.1)"], "lwlock": [], "buffer": []},
   "top_queryids_available": true,
   "coverage": {
     "from": "2026-07-04T00:00:00+00:00",
