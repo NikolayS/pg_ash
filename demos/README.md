@@ -60,8 +60,10 @@ Collection settings and history availability remain available as stills; they do
 |---|---|---|
 | `assets/<scene>.svg` | `make stills` | the primary still. Vector, byte-deterministic, crisp at any zoom |
 | `assets/<scene>.png` | `make stills` | `ASH_SCALE`× raster of the same SVG (default 2×) |
-| `assets/ash_demo.gif` | `make demo` | the reel |
+| `assets/ash_demo.gif` | `make demo` | incident investigation reel |
 | `assets/ash_demo.mp4` | `make demo` | same render, with pause, seek, and full-screen player controls |
+| `assets/ash_overview.gif` | `make demo` | multi-horizon triage & LLM JSON report reel |
+| `assets/ash_overview.mp4` | `make demo` | same render, with pause, seek, and full-screen player controls |
 
 The scene list is data, not code: `scenes/scenes.tsv`. Adding a documentation
 image means adding one line to that file.
@@ -123,7 +125,7 @@ that has the extension. It is never on the critical path.
 make -C demos doctor     # what is installed, what is missing, which backends work
 make -C demos seed       # ~22s: a frozen incident window + its shape assertions
 make -C demos stills     # assets/*.svg (+ *.png)
-make -C demos demo       # assets/ash_demo.gif + .mp4
+make -C demos demo       # assets/ash_demo.{gif,mp4} + assets/ash_overview.{gif,mp4}
 make -C demos all        # both, from ONE seed and ONE frozen window
 make -C demos check      # no database at all: renderer regression gate
 make -C demos down       # remove only a database/container this run created

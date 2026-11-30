@@ -230,8 +230,9 @@ jobs:
           ASH_BACKEND: local
         run: |
           # Checkout contains these tracked reels. Removing them makes the
-          # post-capture existence checks prove this run recreated both.
-          rm -f -- assets/ash_demo.gif assets/ash_demo.mp4
+          # post-capture existence checks prove this run recreated all reels.
+          rm -f -- assets/ash_demo.gif assets/ash_demo.mp4 \
+            assets/ash_overview.gif assets/ash_overview.mp4
           make -C demos all
 
       - name: Demo-rot alarm
@@ -254,9 +255,12 @@ jobs:
         run: |
           set -euo pipefail
           test -s demos/out/window.env
-          test -s demos/out/transcript.log
+          test -s demos/out/ash_demo_transcript.log
+          test -s demos/out/ash_overview_transcript.log
           test -s assets/ash_demo.gif
           test -s assets/ash_demo.mp4
+          test -s assets/ash_overview.gif
+          test -s assets/ash_overview.mp4
 
       - name: Upload the artifacts a human can eyeball
         if: steps.gate.outputs.run == 'yes' && always()
@@ -270,8 +274,10 @@ jobs:
             assets/*.png
             assets/ash_demo.gif
             assets/ash_demo.mp4
-            demos/out/transcript.log
-            demos/out/stderr.log
+            assets/ash_overview.gif
+            assets/ash_overview.mp4
+            demos/out/*transcript.log
+            demos/out/*stderr.log
             demos/out/window.env
             demos/out/shots/*.ansi
             demos/out/raw/**

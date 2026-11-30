@@ -353,7 +353,17 @@ drv_submit() {
   # gets the same result from `psql -A`. Neither uses sed, which is where the
   # old record.sh had its latent BSD/GNU divergence.
   if [ -n "${DRV_TERMINATOR:-}" ]; then
-    parts[${#parts[@]}]="   $DRV_TERMINATOR"
+    if [ "$DRV_TERMINATOR" = ":color" ] && [ "${#parts[@]}" -gt 0 ]; then
+      local tail_ix=$(( ${#parts[@]} - 1 ))
+      local cand="${parts[$tail_ix]} :color"
+      if [ "$(( ${#cand} + 6 ))" -le "$cols" ]; then
+        parts[$tail_ix]="$cand"
+      else
+        parts[${#parts[@]}]="   :color"
+      fi
+    else
+      parts[${#parts[@]}]="   $DRV_TERMINATOR"
+    fi
   fi
   last_ix=$(( ${#parts[@]} - 1 ))
 
@@ -394,6 +404,15 @@ drv_shot() {
 # drv_hold <sec> — the ONLY surviving sleep. A dramatic beat, never a sync.
 # ---------------------------------------------------------------------------
 drv_hold() { sleep "$1"; }
+
+# ---------------------------------------------------------------------------
+# drv_clear — clear the visible pane cleanly between scenes so previous tables
+# never sit half-truncated at the top of the next scene.
+# ---------------------------------------------------------------------------
+drv_clear() {
+  drv_tmux send-keys -t "$DRV_SESSION_ID" C-l
+  sleep 0.25
+}
 
 # ---------------------------------------------------------------------------
 # drv_run <scene_name> [sql] [markers] [hold]

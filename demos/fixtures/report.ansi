@@ -1,65 +1,65 @@
-[38;2;80;250;123mash [38;2;98;114;164m▸ [38;2;230;237;243mselect jsonb_pretty(ash.report(since => $STORM_SINCE, until => $STORM_UNTIL, n => 2) -[0m
+[38;2;80;250;123mash [38;2;98;114;164m▸ [38;2;230;237;243mselect jsonb_pretty(ash.report(since => :'storm_since', until => :'storm_until', n => 2) -[0m
 [38;2;230;237;243m      array['cluster_name', 'aas_p999', 'aas_worst1m', 'top_events_p999', 'top_events_worst1m',[0m
 [38;2;230;237;243m      'top_queryids_p999', 'top_queryids_worst1m']) as report;[0m
 
 {
     "aas_avg": {
-        "io": 0.45,
-        "cpu": 0.95,
-        "ipc": 0.07,
+        "io": 0.40,
+        "cpu": 1.12,
+        "ipc": 0.10,
         "lock": 11.00,
-        "total": 12.47,
+        "total": 12.65,
         "buffer": 0.00,
-        "lwlock": 0.00
+        "lwlock": 0.03
     },
     "aas_p99": {
-        "io": 0.58,
-        "cpu": 1.24,
-        "ipc": 0.16,
+        "io": 0.50,
+        "cpu": 1.25,
+        "ipc": 0.17,
         "lock": 11.00,
-        "total": 12.58,
+        "total": 12.75,
         "buffer": 0.00,
-        "lwlock": 0.00
+        "lwlock": 0.08
     },
     "coverage": {
-        "to": "2026-11-29T16:49:00-08:00",
-        "from": "2026-11-29T16:44:00-08:00",
+        "to": "2026-11-30T06:49:00-08:00",
+        "from": "2026-11-30T06:44:00-08:00",
         "source": "rollup_1m",
         "minutes_expected": 5,
         "minutes_with_data": 5,
-        "raw_retention_start": "2026-11-28T17:43:00-08:00"
+        "raw_retention_start": "2026-11-29T07:47:00-08:00"
     },
     "top_events_p99": {
         "io": [
-            "DataFileRead(0.5)",
-            "DataFileWrite(0.1)"
+            "DataFileRead(0.2)",
+            "WalWrite(0.1)"
         ],
         "ipc": [
-            "BgworkerShutdown(0.2)"
         ],
         "lock": [
-            "transactionid(9.3)",
-            "tuple(1.7)"
+            "transactionid(8.0)",
+            "tuple(3.0)"
         ],
         "buffer": [
         ],
         "lwlock": [
+            "BufferMapping(0.1)"
         ]
     },
     "top_queryids_p99": {
         "io": [
-            "-7217013361855721673(0.3)",
-            "-8671454033834589729(0.3)"
-        ],
-        "ipc": [
-            "-7217013361855721673(0.2)"
+            "-6796648778530205384(0.3)",
+            "-2538398869712507982(0.1)"
         ],
         "lock": [
-            "-8671454033834589729(11.0)"
+            "-6796648778530205384(11.0)"
         ],
         "total": [
-            "-8671454033834589729(11.2)",
-            "-7217013361855721673(0.9)"
+            "-6796648778530205384(11.3)",
+            "-2538398869712507982(1.0)"
+        ],
+        "lwlock": [
+            "-2538398869712507982(0.1)"
         ]
     },
     "top_queryids_available": true

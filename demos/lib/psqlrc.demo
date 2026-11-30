@@ -62,6 +62,10 @@
 -- session level means the scene SQL does not have to.
 set ash.color = on;
 
+-- Short macro for raw ANSI colour rendering on psql 16+, keeping typed demo
+-- queries free of verbose \g (format=unaligned ...) boilerplate.
+\set color '\\g (format=unaligned fieldsep=''  '')'
+
 -- Do not echo timing or the "SET" tag noise from this file.
 \timing off
 
