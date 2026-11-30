@@ -302,8 +302,12 @@ The [report reference](docs/REFERENCE.md#machine-report) explains coverage and m
 - Retention changes the detail available for older incidents.
 
 See [known limits](docs/REFERENCE.md#known-limits) before interpreting production results.
-No portable 2.0 overhead budget has been established.
-Measure sampler latency, WAL, storage growth, and scheduler lateness on your target workload.
+
+## Overhead
+
+On an 8-vCPU dedicated server running PostgreSQL 18.7 (`cron.log_run = off`), 1-second sampling used **0.225%** of host CPU (~17.3 ms/tick) under 100-session saturation, kept workload TPS impact within **<= 2%** (worst measured cell -1.57% on read-write TPC-B, -0.70% at 99.93% CPU saturation), produced zero skipped or missed samples, and generated **32–81 MiB/day** of steady-state WAL (16 MiB/day with `sample_unlogged`, 18 MiB/day at 15s cadence; leaving `cron.log_run = on` doubles WAL to ~170 MiB/day).
+Default-on 1-second sampling is defensible on 4+ vCPU instances; use 15-second cadence on 1–2 vCPU instances or tight WAL budgets, and verify on your target workload.
+See [benchmarks/README.md](benchmarks/README.md) for the full matrix, flame graphs, and reproducible harness.
 
 ## Learn more
 

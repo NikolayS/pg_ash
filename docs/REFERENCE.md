@@ -618,7 +618,9 @@ This remains part of [#137](https://github.com/NikolayS/pg_ash/issues/137).
 Measure sampler latency, WAL, storage growth, and scheduler lateness on the
 target workload, especially when the server is already saturated. Volume
 depends on active sessions, query diversity, and database distribution, not
-just database size. No portable v2 overhead budget has been established.
+just database size. See [benchmarks/README.md](../benchmarks/README.md) for
+measured PostgreSQL 18.7 overhead across 10–100 active sessions, `perf` flame
+graphs, WAL deltas, and the default-on vs 15-second cadence recommendation.
 
 ## Compared to alternatives
 
