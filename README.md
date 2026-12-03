@@ -250,8 +250,8 @@ Here `1m` and `5m` sit near 2 AAS while `1h` shows `peak_aas = 13.00`. Something
 `ash.chart()` draws stacked Average Active Sessions directly in `psql`, using both 24-bit wait-class colors and distinct block characters (`█`, `▓`, `░`, `▒`, `·`) so charts stay readable even in monochrome terminals.
 
 ```sql
-\set since '2026-11-30 06:36:00-08'
-\set until '2026-11-30 07:00:00-08'
+\set since '2026-12-03 11:36:00-08'
+\set until '2026-12-03 12:00:00-08'
 
 select to_char(bucket_start, 'HH24:MI') as bucket, to_char(aas, '90.00') as aas, rtrim(chart) as chart
 from ash.chart(since => :'since', until => :'until', bucket => '2 minutes', n => 5, width => 66, color => true);
@@ -281,11 +281,11 @@ Colors match standard wait classes (green = `CPU*`, red = `Lock`, blue = `IO`, p
 
 ### Drill into waits, queries, and baselines
 
-Once `ash.chart()` locates the spike (`06:44` to `06:49`), narrow the window and drill down in three queries:
+Once `ash.chart()` locates the spike (`11:44` to `11:49`), narrow the window and drill down in three queries:
 
 ```sql
-\set storm_since '2026-11-30 06:44:00-08'
-\set storm_until '2026-11-30 06:49:00-08'
+\set storm_since '2026-12-03 11:44:00-08'
+\set storm_until '2026-12-03 11:49:00-08'
 
 -- 1. Rank wait events during the spike
 select key, avg_aas, peak_aas, p99_aas, pct
@@ -308,8 +308,8 @@ from ash.top(
 
 ```sql
 -- 3. Compare the spike against the preceding calm baseline
-\set base_since '2026-11-30 06:36:00-08'
-\set base_until '2026-11-30 06:44:00-08'
+\set base_since '2026-12-03 11:36:00-08'
+\set base_until '2026-12-03 11:44:00-08'
 
 select key, avg_aas_1, avg_aas_2, avg_delta, pct_2
 from ash.compare(
@@ -370,19 +370,19 @@ from ash.periods();
 ```text
  period |  source   | buckets_with_data | avg_aas | peak_aas | p99_aas
 --------+-----------+-------------------+---------+----------+---------
- 1m     | raw       |                 1 |    1.92 |     1.92 |    1.92
- 5m     | raw       |                 5 |    1.95 |     2.00 |    2.00
- 1h     | rollup_1h |                28 |    1.88 |    13.00 |   12.98
+ 1m     | raw       |                 1 |    1.83 |     1.83 |    1.83
+ 5m     | raw       |                 5 |    1.87 |     1.92 |    1.92
+ 1h     | rollup_1h |                28 |    1.89 |    13.00 |   13.00
 ```
 
-*"Load is back to ~1.9 AAS now, but `1h` hit a 13.00 peak. Let's inspect the timeline to isolate the exact spike window."*
+*"Load is back to ~1.8 AAS now, but `1h` hit a 13.00 peak. Let's inspect the timeline to isolate the exact spike window."*
 
 ```sql
 select bucket_start, aas, detail
 from ash.chart(since => now() - interval '30 minutes', bucket => '2 minutes', color => false);
 ```
 
-*"The spike ran from 06:44 to 06:49 (12.92 AAS peak vs 1.67–1.96 calm 2-minute baseline), dominated by `Lock:transactionid` and `Lock:tuple`."*
+*"The spike ran from 11:44 to 11:49 (13.00 AAS peak vs 1.79–1.96 calm 2-minute baseline), dominated by `Lock:transactionid` and `Lock:tuple`."*
 
 **Step 2: Rank wait events inside the spike window**
 
@@ -394,13 +394,13 @@ from ash.top('wait_event', since => :'storm_since', until => :'storm_until', ord
 ```text
         key         | avg_aas | peak_aas | p99_aas |  pct
 --------------------+---------+----------+---------+-------
- Lock:transactionid |    8.03 |     9.00 |    9.00 | 62.11
- Lock:tuple         |    2.97 |     4.33 |    4.31 | 22.94
- CPU*               |    1.12 |     1.25 |    1.25 |  8.63
- IO:DataFileRead    |    0.22 |     0.33 |    0.33 |  1.68
+ Lock:transactionid |    7.93 |     8.75 |    8.74 | 61.10
+ Lock:tuple         |    3.07 |     4.42 |    4.37 | 23.62
+ CPU*               |    0.98 |     1.17 |    1.17 |  7.57
+ IO:DataFileRead    |    0.38 |     0.58 |    0.58 |  2.95
 ```
 
-*"85% of active session time went to row-level lock waits (`Lock:transactionid` 62.11% + `Lock:tuple` 22.94%). Multiple sessions queued on overlapping rows."*
+*"85% of active session time went to row-level lock waits (`Lock:transactionid` 61.10% + `Lock:tuple` 23.62%). Multiple sessions queued on overlapping rows."*
 
 **Step 3: Find which statements experienced the lock waits**
 
@@ -416,7 +416,7 @@ from ash.top(
 ```text
          key          |                      query_text                      | avg_aas |  pct
 ----------------------+------------------------------------------------------+---------+--------
- -6796648778530205384 | UPDATE pgbench_accounts SET abalance = abalance + $1 |    8.03 | 100.00
+ -6796648778530205384 | UPDATE pgbench_accounts SET abalance = abalance + $1 |    7.93 | 100.00
 ```
 
 *"One normalized statement (`UPDATE pgbench_accounts SET abalance = abalance + $1`) accounts for 100% of the `Lock:transactionid` wait time."*
@@ -434,14 +434,14 @@ from ash.compare(
 ```text
         key         | avg_aas_1 | avg_aas_2 | avg_delta | pct_2
 --------------------+-----------+-----------+-----------+-------
- Lock:transactionid |           |      8.03 |      8.03 | 62.11
- Lock:tuple         |           |      2.97 |      2.97 | 22.94
- CPU*               |      1.75 |      1.12 |     -0.63 |  8.63
+ Lock:transactionid |           |      7.93 |      7.93 | 61.10
+ Lock:tuple         |           |      3.07 |      3.07 | 23.62
+ CPU*               |      1.76 |      0.98 |     -0.78 |  7.57
 ```
 
 **Step 5: Agent's conclusion**
 
-> **Observed mechanism:** Severe row-lock contention between 06:44 and 06:49 (`Lock:transactionid` +8.03 AAS, `Lock:tuple` +2.97 AAS) while active CPU work fell from 1.75 to 1.12 AAS. Concurrent `UPDATE pgbench_accounts SET abalance = abalance + $1` transactions waited on each other for the same hot rows.
+> **Observed mechanism:** Severe row-lock contention between 11:44 and 11:49 (`Lock:transactionid` +7.93 AAS, `Lock:tuple` +3.07 AAS) while active CPU work fell from 1.76 to 0.98 AAS. Concurrent `UPDATE pgbench_accounts SET abalance = abalance + $1` transactions waited on each other for the same hot rows.
 >
 > **Next checks & fixes:**
 > 1. Inspect transaction scope around this `UPDATE` and move any network or client work outside the transaction so row locks release immediately.
