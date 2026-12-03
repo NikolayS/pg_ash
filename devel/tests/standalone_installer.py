@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""Real PostgreSQL behavioral & schema-equivalence tests for #323 standalone installer.
+
+Executes `devel/sql/ash-install-standalone.sql` via `psql -X -c "<entire SQL>"`,
+which sends the entire file as one plain-SQL query string to PostgreSQL without
+any psql meta-command processing (matching database drivers such as ActiveRecord,
+psycopg, pgx, and JDBC).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.util
+import os
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "devel" / "scripts"))
+
+import ash_sql_chain  # noqa: E402
+import build_standalone_installer as bsi  # noqa: E402
+
+
+PGRES_EMPTY_QUERY = 0
+PGRES_COMMAND_OK = 1
+PGRES_TUPLES_OK = 2
+CONNECTION_OK = 0
+
+
+def load_libpq() -> ctypes.CDLL:
+    """Load libpq so we execute SQL via raw PQexec (identical to database drivers)."""
+    candidates: list[str] = []
+    # Check pg_config --libdir first so Homebrew/custom PG installs resolve cleanly.
+    try:
+        libdir = subprocess.check_output(
+            ["pg_config", "--libdir"], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        if libdir:
+            for name in ("libpq.so.5", "libpq.so", "libpq.5.dylib", "libpq.dylib"):
+                p = Path(libdir) / name
+                if p.exists():
+                    candidates.append(str(p))
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        pass
+
+    found = ctypes.util.find_library("pq")
+    if found:
+        candidates.append(found)
+    candidates.extend(
+        (
+            "libpq.so.5",
+            "libpq.so",
+            "libpq.5.dylib",
+            "libpq.dylib",
+            "/opt/homebrew/lib/libpq.dylib",
+            "/usr/local/lib/libpq.dylib",
+            "/usr/lib/x86_64-linux-gnu/libpq.so.5",
+            "/usr/lib/aarch64-linux-gnu/libpq.so.5",
+        )
+    )
+
+    last_err: Exception | None = None
+    for cand in dict.fromkeys(candidates):
+        try:
+            lib = ctypes.CDLL(cand)
+            lib.PQconnectdb.argtypes = [ctypes.c_char_p]
+            lib.PQconnectdb.restype = ctypes.c_void_p
+            lib.PQstatus.argtypes = [ctypes.c_void_p]
+            lib.PQstatus.restype = ctypes.c_int
+            lib.PQerrorMessage.argtypes = [ctypes.c_void_p]
+            lib.PQerrorMessage.restype = ctypes.c_char_p
+            lib.PQexec.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            lib.PQexec.restype = ctypes.c_void_p
+            lib.PQresultStatus.argtypes = [ctypes.c_void_p]
+            lib.PQresultStatus.restype = ctypes.c_int
+            lib.PQclear.argtypes = [ctypes.c_void_p]
+            lib.PQclear.restype = None
+            lib.PQfinish.argtypes = [ctypes.c_void_p]
+            lib.PQfinish.restype = None
+            return lib
+        except OSError as exc:
+            last_err = exc
+    raise RuntimeError(f"could not load libpq for plain-SQL PQexec test: {last_err}")
+
+
+def pqexec_plain_sql(dbname: str, sql: str) -> tuple[bool, str]:
+    """Send the entire SQL string via libpq PQexec (zero psql preprocessing)."""
+    lib = load_libpq()
+    env = psql_env()
+    parts = [f"dbname='{dbname}'"]
+    for env_key, conn_key in (
+        ("PGHOST", "host"),
+        ("PGPORT", "port"),
+        ("PGUSER", "user"),
+        ("PGPASSWORD", "password"),
+    ):
+        val = env.get(env_key)
+        if val:
+            escaped = val.replace("\\", "\\\\").replace("'", "\\'")
+            parts.append(f"{conn_key}='{escaped}'")
+    conninfo = " ".join(parts).encode("utf-8")
+
+    conn = lib.PQconnectdb(conninfo)
+    if not conn:
+        raise RuntimeError("PQconnectdb returned NULL")
+    try:
+        if lib.PQstatus(conn) != CONNECTION_OK:
+            err = lib.PQerrorMessage(conn).decode("utf-8", "replace")
+            raise RuntimeError(f"PQconnectdb failed for {dbname}: {err}")
+        res = lib.PQexec(conn, sql.encode("utf-8"))
+        if not res:
+            err = lib.PQerrorMessage(conn).decode("utf-8", "replace")
+            return False, err
+        try:
+            status = lib.PQresultStatus(res)
+            if status in (PGRES_COMMAND_OK, PGRES_TUPLES_OK, PGRES_EMPTY_QUERY):
+                return True, ""
+            err = lib.PQerrorMessage(conn).decode("utf-8", "replace")
+            return False, f"status={status}: {err}"
+        finally:
+            lib.PQclear(res)
+    finally:
+        lib.PQfinish(conn)
+
+
+CATALOG_SNAPSHOT_SQL = r"""
+with objects as (
+  -- 1. Tables and views
+  select 'rel' as kind,
+         c.relname as ident,
+         c.relkind::text || '|' || c.relpersistence::text || '|' || coalesce(obj_description(c.oid, 'pg_class'), '') as spec
+  from pg_class c
+  join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname = 'ash'
+    and c.relkind in ('r', 'p', 'v', 'S')
+
+  union all
+
+  -- 2. Columns (name, type, not-null, default, comment)
+  select 'col' as kind,
+         c.relname || '.' || lpad(a.attnum::text, 3, '0') || '.' || a.attname as ident,
+         format_type(a.atttypid, a.atttypmod)
+         || '|' || a.attnotnull::text
+         || '|' || coalesce(pg_get_expr(d.adbin, d.adrelid), '')
+         || '|' || coalesce(col_description(c.oid, a.attnum), '') as spec
+  from pg_class c
+  join pg_namespace n on n.oid = c.relnamespace
+  join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
+  left join pg_attrdef d on d.adrelid = c.oid and d.adnum = a.attnum
+  where n.nspname = 'ash'
+    and c.relkind in ('r', 'p', 'v')
+
+  union all
+
+  -- 3. Constraints
+  select 'con' as kind,
+         c.relname || '.' || con.conname as ident,
+         con.contype::text || '|' || pg_get_constraintdef(con.oid) as spec
+  from pg_constraint con
+  join pg_class c on c.oid = con.conrelid
+  join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname = 'ash'
+
+  union all
+
+  -- 4. Indexes
+  select 'idx' as kind,
+         i.relname as ident,
+         pg_get_indexdef(i.oid) as spec
+  from pg_index ix
+  join pg_class i on i.oid = ix.indexrelid
+  join pg_namespace n on n.oid = i.relnamespace
+  where n.nspname = 'ash'
+
+  union all
+
+  -- 5. Triggers
+  select 'trg' as kind,
+         c.relname || '.' || t.tgname as ident,
+         pg_get_triggerdef(t.oid) as spec
+  from pg_trigger t
+  join pg_class c on c.oid = t.tgrelid
+  join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname = 'ash'
+    and not t.tgisinternal
+
+  union all
+
+  -- 6. Functions, procedures, and aggregates (full definition + ACL + comments)
+  select 'proc' as kind,
+         p.prokind::text || ':' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')' as ident,
+         case
+           when p.prokind = 'a' then
+             (
+               select a.aggtransfn::regproc::text
+                      || '|' || a.aggtranstype::regtype::text
+                      || '|' || coalesce(a.aggfinalfn::regproc::text, '')
+                      || '|' || coalesce(a.agginitval, '')
+               from pg_aggregate a
+               where a.aggfnoid = p.oid
+             )
+           else pg_get_functiondef(p.oid)
+         end
+         || '|' || coalesce(array_to_string(p.proacl::text[], ','), '')
+         || '|' || coalesce(obj_description(p.oid, 'pg_proc'), '') as spec
+  from pg_proc p
+  join pg_namespace n on n.oid = p.pronamespace
+  where n.nspname = 'ash'
+
+  union all
+
+  -- 6b. Relation ACLs and schema ACL/comment
+  select 'acl' as kind,
+         'rel:' || c.relname as ident,
+         coalesce(array_to_string(c.relacl::text[], ','), '') as spec
+  from pg_class c
+  join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname = 'ash'
+    and c.relkind in ('r', 'p', 'v', 'S')
+
+  union all
+
+  select 'acl' as kind,
+         'schema:ash' as ident,
+         coalesce(array_to_string(n.nspacl::text[], ','), '')
+         || '|' || coalesce(obj_description(n.oid, 'pg_namespace'), '') as spec
+  from pg_namespace n
+  where n.nspname = 'ash'
+
+  union all
+
+  -- 7. ash.config row (excluding install/rotate wall-clock timestamps)
+  select 'cfg' as kind,
+         'singleton' as ident,
+         (to_jsonb(cfg) - array['installed_at', 'rotated_at'])::text as spec
+  from ash.config cfg
+)
+select kind || E'\t' || ident || E'\t' || replace(spec, E'\n', '\\n')
+from objects
+order by kind, ident;
+"""
+
+
+def psql_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.setdefault("PGHOST", "localhost")
+    env.setdefault("PGUSER", "postgres")
+    env.setdefault("PGPASSWORD", "postgres")
+    return env
+
+
+def run_psql(
+    dbname: str,
+    *,
+    sql: str | None = None,
+    file_path: Path | None = None,
+    as_single_command: bool = False,
+    tuples_only: bool = False,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    cmd = ["psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", dbname]
+    if tuples_only:
+        cmd.extend(["-A", "-t"])
+    stdin_text = None
+    if file_path is not None:
+        cmd.extend(["-f", str(file_path)])
+    elif sql is not None and as_single_command:
+        # -c sends the entire string directly to the PostgreSQL server via PQexec
+        # with zero psql meta-command interpretation — identical to app drivers.
+        cmd.extend(["-c", sql])
+    elif sql is not None:
+        stdin_text = sql
+    result = subprocess.run(
+        cmd,
+        input=stdin_text,
+        text=True,
+        capture_output=True,
+        env=psql_env(),
+        timeout=120,
+    )
+    if check and result.returncode != 0:
+        raise RuntimeError(
+            f"psql failed (rc={result.returncode}) on db={dbname}:\n"
+            f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+        )
+    return result
+
+
+def main() -> None:
+    # 1. Verify committed standalone installer matches source installer.
+    msg = bsi.verify_pair(bsi.DEVEL_SOURCE, bsi.DEVEL_STANDALONE, check_only=True)
+    print(f"PASS sync: {msg}")
+
+    standalone_sql = bsi.DEVEL_STANDALONE.read_text(encoding="utf-8")
+    expected_version = ash_sql_chain.install_version(bsi.DEVEL_SOURCE)
+
+    suffix = uuid.uuid4().hex[:10]
+    db_psql = f"ash_std_psql_{suffix}"
+    db_drv = f"ash_std_drv_{suffix}"
+    db_fail = f"ash_std_fail_{suffix}"
+    dbs = (db_psql, db_drv, db_fail)
+
+    for db in dbs:
+        run_psql("postgres", sql=f'create database "{db}";', as_single_command=True)
+
+    try:
+        # 2. Fresh install via psql -f (reference)
+        run_psql(db_psql, file_path=bsi.DEVEL_SOURCE)
+
+        # 3. Fresh install via raw libpq PQexec (single plain-SQL string, zero psql parser)
+        ok, err = pqexec_plain_sql(db_drv, standalone_sql)
+        assert ok, f"PQexec fresh install failed: {err}"
+        print("PASS fresh install via raw libpq PQexec (zero psql preprocessing)")
+
+        # 3b. Confirm the psql-wrapped source installer WOULD fail via raw libpq PQexec
+        source_sql = bsi.DEVEL_SOURCE.read_text(encoding="utf-8")
+        src_ok, _ = pqexec_plain_sql(db_fail, source_sql)
+        assert not src_ok, "control check failed: psql-wrapped ash-install.sql unexpectedly succeeded in raw PQexec"
+        print("PASS control: psql-wrapped ash-install.sql rejected by raw PQexec as expected")
+
+        # 4. Exact schema & config equivalence between psql -f and plain-SQL standalone
+        snap_psql = run_psql(db_psql, sql=CATALOG_SNAPSHOT_SQL, tuples_only=True).stdout
+        snap_drv = run_psql(db_drv, sql=CATALOG_SNAPSHOT_SQL, tuples_only=True).stdout
+        if snap_psql != snap_drv:
+            psql_lines = snap_psql.splitlines()
+            drv_lines = snap_drv.splitlines()
+            diff_preview = []
+            for idx, (a, b) in enumerate(zip(psql_lines, drv_lines), 1):
+                if a != b:
+                    diff_preview.append(f"line {idx}:\n  psql: {a[:200]}\n  drv : {b[:200]}")
+                    if len(diff_preview) >= 5:
+                        break
+            raise AssertionError(
+                f"schema mismatch (psql={len(psql_lines)} rows, drv={len(drv_lines)} rows):\n"
+                + "\n".join(diff_preview)
+            )
+        print(f"PASS schema equivalence ({len(snap_drv.splitlines())} catalog objects identical)")
+
+        # 5. Behavioral smoke + idempotent plain-SQL re-apply preserving data
+        run_psql(
+            db_drv,
+            sql=f"""
+do $$
+declare
+  v_ver text;
+  v_rows int;
+begin
+  select value into v_ver from ash.status() where metric = 'version';
+  assert v_ver = '{expected_version}', format('expected version %s, got %s', '{expected_version}', v_ver);
+  perform ash.take_sample();
+  select count(*) into v_rows from ash.periods();
+  assert v_rows = 6, format('expected 6 periods rows, got %s', v_rows);
+  perform ash.top('wait_event', since => now() - interval '5 minutes', until => now());
+  perform ash.report(since => now() - interval '5 minutes', until => now());
+end $$;
+""",
+        )
+        # Re-apply standalone installer via raw libpq PQexec
+        ok, err = pqexec_plain_sql(db_drv, standalone_sql)
+        assert ok, f"PQexec idempotent re-apply failed: {err}"
+        ver_after = run_psql(
+            db_drv,
+            sql="select value from ash.status() where metric = 'version';",
+            tuples_only=True,
+        ).stdout.strip()
+        assert ver_after == expected_version, f"re-apply version mismatch: {ver_after!r}"
+        print("PASS behavioral smoke + idempotent plain-SQL re-apply via PQexec")
+
+        # 6. Atomic rollback on mid-install error via raw libpq PQexec
+        run_psql(
+            db_fail,
+            sql="create schema ash; create view ash.config as select true as singleton;",
+            as_single_command=True,
+        )
+        failed_ok, _ = pqexec_plain_sql(db_fail, standalone_sql)
+        assert not failed_ok, "expected standalone installer to fail on conflicting ash.config view"
+        run_psql(
+            db_fail,
+            sql="""
+do $$
+begin
+  assert to_regclass('ash.config') is not null, 'pre-existing view must survive rollback';
+  assert to_regclass('ash.sample') is null, 'partial ash.sample table must not survive rollback';
+  assert not exists (
+    select 1 from pg_proc p
+    join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'ash'
+  ), 'partial ash functions must not survive rollback';
+end $$;
+""",
+        )
+        print("PASS atomic rollback on plain-SQL PQexec error")
+    finally:
+        for db in dbs:
+            run_psql(
+                "postgres",
+                sql=f'drop database if exists "{db}" with (force);',
+                as_single_command=True,
+                check=False,
+            )
+
+
+if __name__ == "__main__":
+    main()

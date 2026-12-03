@@ -163,6 +163,11 @@ Right before tagging any prerelease or final release, use a release-stamp PR to
 promote the development SQL into released core SQL:
 
 1. Replace `sql/ash-install.sql` with `devel/sql/ash-install.sql`.
+   Regenerate `devel/sql/ash-install-standalone.sql` and promote it to
+   `sql/ash-install-standalone.sql` with
+   `python3 devel/scripts/build_standalone_installer.py --released` so
+   plain-SQL database drivers get a matching, psql-free installer alongside
+   `sql/ash-install.sql` (issue #323).
 2. For the first stamp of a new stable line, move
    `devel/sql/ash-X.Y-to-A.B.sql` to
    `sql/migrations/ash-X.Y-to-A.B.sql`. For a later prerelease or the final
