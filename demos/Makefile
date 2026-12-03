@@ -24,7 +24,7 @@ help:
 	@echo '  make preflight  run every scene scripted and gate it on the column budget'
 	@echo '  make capture    seed + preflight + scripted capture -> out/raw, out/ansi'
 	@echo '  make stills     capture + render -> assets/*.svg (+ *.png)'
-	@echo '  make demo       seed + record the reel -> assets/ash_demo.gif + .mp4'
+	@echo '  make demo       seed + record the reels -> assets/ash_demo + ash_overview (.gif/.mp4)'
 	@echo '  make render     re-render the LAST recording (skips the 75s tmux pass)'
 	@echo '  make all        stills + demo, from ONE seed and ONE frozen window'
 	@echo '  make check      NO DATABASE: verify manifest and re-render fixtures'
@@ -76,17 +76,18 @@ capture:
 stills:
 	@$(ASH_DEMO) stills
 
-## demo: assets/ash_demo.gif + .mp4
+## demo: assets/ash_demo.{gif,mp4} + assets/ash_overview.{gif,mp4}
 demo:
 	@$(ASH_DEMO) demo
 
-## render: redo agg -> chrome -> gif/mp4 from the cast that is already on disk.
+## render: redo agg -> chrome -> gif/mp4 from the casts that are already on disk.
 #
 # The tmux recording is 75 of the ~155 seconds `make demo` costs, and it is the
 # part that does NOT change when you adjust the theme, the chrome plate, the
 # palette or the size budget. This target is how those get iterated on.
 render:
-	@./bin/record-demo.sh --render-only
+	@./bin/record-demo.sh --profile incident --render-only
+	@./bin/record-demo.sh --profile overview --render-only
 
 ## all: both halves, from ONE seed and ONE frozen window.
 #

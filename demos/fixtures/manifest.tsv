@@ -1,8 +1,8 @@
-status	ffff687da42d8d7b37c1631d274ca4f02368d9b67ffd3447ccb29d974214af4a	ash.status() — collection settings
-periods	7f0a61a9f12d93caf1c7adfbcbde55e6bccdcb84428d47733cfeb7ced638428b	ash.periods() — multi-horizon triage
-chart	734d94e32dfe76a8c3e8e31dc25653a397927218f108460a37395776e0d188ab	ash.chart() — 1. When did load spike?
-top_event	0a2fb651b7f783d210b0882e26500036e36b2c10c76252ce04da3a8078fb4130	ash.top('wait_event') — 2. What were sessions waiting for?
-top_query	68153dc1a66b266092d9606900808379672f03c364a17477b23d0f8cb7637513	ash.top('query_id') — 3. Which statements hit the wait?
-compare	18084f9e043221e3ac2ceedd1b1bf7f66b1457e61c26657ab796b984294d955a	ash.compare() — 4. Incident vs calm baseline
-summary	66679459cef7939a855150e6aa743a6fe56e64b85d275fc0ba55d241e1773e55	ash.summary() — the one-paragraph verdict
-report	37f1b6325759146bbea31760acabf9f03dc6d713ed62e8b005e4ad9cf089d53d	ash.report() — hand this to an LLM
+status	ba8780b3aa2a0bd98a9d93cffbf11ebaa59459ad6588f05ab7ae4d3ad82725f0	ash.status() — collection settings
+periods	66289b04c804bcae46d07289608d60a42eae571f2d778cf77e88743c1845f3af	ash.periods() — multi-horizon triage
+chart	634ff02bc25ec5cb55c99643fbae790112f6405fe7be3d598f93a2ef93f8d79f	ash.chart() — 1. When did load spike?
+top_event	3a826e8df1fd515a4b8121dd6d45392117e6201b3c8cf3880e2f20ab0f5e4940	ash.top('wait_event') — 2. What were sessions waiting for?
+top_query	0dde9bf7673b43448074e278fa973ef30f603f36fc0b897883f1965b74038408	ash.top('query_id') — 3. Which statements hit the wait?
+compare	fa48b6b3018538130359567b9343550b6c2669cfcad1012d887e8dcae2ee6957	ash.compare() — 4. Incident vs calm baseline
+summary	8d94e5a1e5c3efbcb07c34ef82c44399b9dac8fe3ccf5393f2e329622794ae61	ash.summary() — the one-paragraph verdict
+report	a0b2a89ef98afdf2791a3daa64898e6529c4f223df29885e24cd12d628062665	ash.report() — hand this to an LLM

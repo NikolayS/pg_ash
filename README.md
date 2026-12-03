@@ -30,7 +30,7 @@ Postgres ships great current-state views, but it keeps almost no session history
 | Sampling rate | 1s default (1–60s via `pg_cron` or external scheduler) | 10ms (in-process) | 10ms (in-process) | 15–60s typical |
 | Query with SQL | Yes | Yes | Yes | Outside Postgres only |
 | Survives restart | Yes (logged default; optional unlogged raw ring) | No (memory ring) | No (memory ring) | Depends on setup |
-| Storage | ~46 MiB/day raw at 100 active sessions + ~120 MiB for 5-year rollups | Memory only | Memory only | External store |
+| Storage | ~46 MiB/day raw at 100 active sessions + ~202 MiB/db for 5-year rollups | Memory only | Memory only | External store |
 | Maintenance bloat | Zero (`TRUNCATE` partition rotation) | Zero | Zero | High |
 | Requirements | Postgres 14–19 (`pg_cron` and `pg_stat_statements` optional) | C extension + restart | C extension + restart | Agent + storage |
 
@@ -89,8 +89,6 @@ commit;
 
 ### Privileges
 
-<a id="privileges"></a>
-
 For full cross-user visibility, the role running sampling (`ash` schema owner or `pg_cron` job owner) should be a superuser or a member of `pg_read_all_stats`. Without it, `pg_stat_activity` hides other users' `query_id` and session details, which skews query attribution.
 
 ```sql
@@ -104,15 +102,15 @@ Key privilege rules in 2.0:
 
 - **Default reader access:** the installer grants the monitoring-reader bundle to `pg_monitor` when available. Opt out with `select ash.revoke_reader('pg_monitor');` (re-run after upgrades or installer re-applies, which restore defaults).
 - **Custom monitoring roles:** call `select ash.grant_reader('grafana');`. This grants only read-only routines and never grants admin calls or `pg_read_all_stats`.
-- **Query text lookup:** monitoring roles that want `query_text` from `pg_stat_statements` also need `pg_monitor` or `pg_read_all_stats`, plus `usage` on the schema containing `pg_stat_statements`.
-- **Lifecycle ownership:** `ash.start()`, `ash.stop()`, `ash.rebuild_partitions()`, and `ash.uninstall()` must run as the `ash` schema owner (use `set role` first if you connect as another superuser).
-
-### Upgrade
+- **Query text lookup:** monitoring roles that want `query_text` from `pg_stat_statements` also need `pg_monitor` or `pg_read_all_stats`, plus `USAGE` on the schema containing `pg_stat_statements`.
+- **Lifecycle ownership:** `ash.start()`, `ash.stop()`, `ash.rebuild_partitions()`, and `ash.uninstall()` must run as the `ash` schema owner (use `SET ROLE` first if you connect as another superuser).
 
 <a id="upgrade-to-20-rc-1"></a>
 <a id="upgrade-to-20-rc-2"></a>
 <a id="upgrade-to-20-rc-3"></a>
 <a id="rc-upgrade-safety"></a>
+
+### Upgrade
 
 2.0 replaces the 1.x reader surface with the unified AAS API, and upgrade scripts are cumulative, so apply any missing `1.x` migrations in order before running `sql/migrations/ash-1.5-to-2.0.sql`. From `1.5` or any earlier `2.0` prerelease (`2.0-alpha1` through `2.0-rc2`), run only `ash-1.5-to-2.0.sql`, which is also safe to reapply to `2.0-rc3`.
 
@@ -145,9 +143,9 @@ Full migration notes and dependent-view guidance live in [docs/REFERENCE.md](doc
 
 ## Function reference
 
-### Readers
-
 <a id="reader-api"></a>
+
+### Readers
 
 Every 2.0 aggregate reader uses named parameters without `p_` prefixes, works on relative or absolute `timestamptz` windows, and automatically selects the finest retained tier (`raw`, `rollup_1m`, `rollup_1h`, or `rollup_1h_flat` when minute detail is incomplete).
 
@@ -157,7 +155,7 @@ Every 2.0 aggregate reader uses named parameters without `p_` prefixes, works on
 | `ash.aas(since, until, [filters...], [bucket])` | Scalar AAS (`avg_aas`, `peak_aas`, `p99_aas`, `backend_seconds`) for one window |
 | `ash.timeline(since, until, [bucket], [filters...])` | Typed AAS time series for dashboards, SQL joins, and agents |
 | `ash.top(dimension, since, until, [filters...], [n], [bucket], [order_by])` | Ranked breakdown by `wait_event`, `wait_event_type`, `query_id`, or `database` |
-| `ash.compare(since_1, until_1, since_2, until_2, [dimension], [filters...], [n])` | Side-by-side baseline vs incident diff (`avg_aas_1`, `avg_aas_2`, `avg_delta`, `pct_2`) |
+| `ash.compare(since_1, until_1, since_2, until_2, [dimension], [n], [filters...], [bucket])` | Side-by-side baseline vs incident diff (`avg_aas_1`, `avg_aas_2`, `avg_delta`, `pct_2`) |
 | `ash.samples(since, until, [n], [filters...])` | Decoded raw samples with timestamps and best-effort query text |
 | `ash.report(since, until, [vcpus], [n])` | Machine-readable `jsonb` summary for LLMs, alerts, and incident artifacts |
 | `ash.chart(since, until, [bucket], [n], [width], [color])` | Stacked ASCII / 24-bit ANSI color AAS chart right inside `psql` |
@@ -172,9 +170,9 @@ Consistent optional filters across readers:
 
 In `ash.top()`, set `order_by => 'peak'` during incidents to surface short spikes that averages hide (options: `'avg'`, `'peak'`, `'p99'`). Filtering by `query_id` or combining `top('query_id')` with a wait filter needs retained raw history; unfiltered `top('query_id')` also reads compacted rollups.
 
-### Admin
-
 <a id="admin-api"></a>
+
+### Admin
 
 Only `ash.rebuild_partitions` and `ash.uninstall` require the exact `'yes'` confirmation token.
 
@@ -185,12 +183,12 @@ Only `ash.rebuild_partitions` and `ash.uninstall` require the exact `'yes'` conf
 | `ash.status()` | Version, cadence, partition ring, retention, rollup watermarks, recovery state, and error counters (reader-safe) |
 | `ash.take_sample()` | Capture one `pg_stat_activity` snapshot (called by the scheduler) |
 | `ash.rotate()` | Roll up endangered raw samples, then `TRUNCATE` and advance the ring slot |
-| `ash.rebuild_partitions(n, 'yes')` | Resize the raw ring to `n` partitions (3–32); drops raw samples while keeping rollups and reader grants |
+| `ash.rebuild_partitions(num_partitions, 'yes')` | Resize the raw ring to `num_partitions` partitions (3–32); drops raw samples while keeping rollups and reader grants |
 | `ash.set_sample_persistence(mode)` | Switch raw `ash.sample_*` partitions between `'logged'` (default) and `'unlogged'` |
-| `ash.rollup_minute([batch])` | Aggregate raw samples into `ash.rollup_1m` (default batch: 60 minutes) |
+| `ash.rollup_minute([batch_limit])` | Aggregate raw samples into `ash.rollup_1m` (default batch: 60 minutes) |
 | `ash.rollup_hour()` | Aggregate completed minutes into `ash.rollup_1h` |
 | `ash.rollup_cleanup()` | Delete expired rollup rows per retention config (preserves minutes pending hourly rollup) |
-| `ash.set_debug_logging([bool])` | Toggle per-session `RAISE LOG` output in `take_sample()`; call with no argument to inspect state |
+| `ash.set_debug_logging([enabled])` | Toggle `RAISE LOG` output per sampled session in `take_sample()`; call with no argument to inspect state |
 | `ash.grant_reader(role)` / `ash.revoke_reader(role)` | Grant or revoke the least-privilege monitoring reader bundle |
 | `ash.uninstall('yes')` | Drop the `ash` schema and unschedule managed `pg_cron` jobs |
 
@@ -202,7 +200,7 @@ Every scheduled routine has a matching admin-only procedure so read/write router
 |---|---|
 | `ash.take_sample()` | `call ash.run_take_sample();` |
 | `ash.rotate()` | `call ash.run_rotate();` |
-| `ash.rollup_minute([batch])` | `call ash.run_rollup_minute();` or `call ash.run_rollup_minute(batch);` |
+| `ash.rollup_minute([batch_limit])` | `call ash.run_rollup_minute();` or `call ash.run_rollup_minute(batch_limit);` |
 | `ash.rollup_hour()` | `call ash.run_rollup_hour();` |
 | `ash.rollup_cleanup()` | `call ash.run_rollup_cleanup();` |
 
@@ -310,6 +308,9 @@ from ash.top(
 
 ```sql
 -- 3. Compare the spike against the preceding calm baseline
+\set base_since '2026-11-30 06:36:00-08'
+\set base_until '2026-11-30 06:44:00-08'
+
 select key, avg_aas_1, avg_aas_2, avg_delta, pct_2
 from ash.compare(
   :'base_since', :'base_until', :'storm_since', :'storm_until',
@@ -334,19 +335,18 @@ Inspect individual decoded samples or dump an incident window to CSV through `as
 
 ```sql
 -- inspect the latest 20 raw samples in a window
-select sample_time, datname, active_backends, wait_event, query_id, left(query_text, 60) as query_text
+select sample_time, database_name, active_backends, wait_event, query_id, left(query_text, 60) as query_text
 from ash.samples(since => :'storm_since', until => :'storm_until', n => 20);
 
 -- export a full incident window from psql
 \copy (select * from ash.samples(since => :'storm_since', until => :'storm_until', n => 1000000)) to '/tmp/incident.csv' csv header
 ```
 
-Use `\copy` in `psql` rather than server-side `copy ... to` on managed services where the Postgres server cannot write to local `/tmp`.
+Use `\copy` in `psql` rather than server-side `COPY ... TO` on managed services where the Postgres server cannot write to local `/tmp`.
 
 <a id="investigation-flow"></a>
 <a id="investigate-an-incident"></a>
 <a id="investigate-an-incident-with-an-agent"></a>
-<a id="llm-assisted-investigation"></a>
 
 ## LLM-assisted investigation
 
@@ -382,7 +382,7 @@ select bucket_start, aas, detail
 from ash.chart(since => now() - interval '30 minutes', bucket => '2 minutes', color => false);
 ```
 
-*"The spike ran from 06:44 to 06:49 (12.92 AAS peak vs 1.75–1.92 calm baseline), dominated by `Lock:transactionid` and `Lock:tuple`."*
+*"The spike ran from 06:44 to 06:49 (12.92 AAS peak vs 1.67–1.96 calm 2-minute baseline), dominated by `Lock:transactionid` and `Lock:tuple`."*
 
 **Step 2: Rank wait events inside the spike window**
 
@@ -405,7 +405,7 @@ from ash.top('wait_event', since => :'storm_since', until => :'storm_until', ord
 **Step 3: Find which statements experienced the lock waits**
 
 ```sql
-select key, left(query_text, 60) as query_text, avg_aas, pct
+select key, left(query_text, 52) as query_text, avg_aas, pct
 from ash.top(
   'query_id',
   since => :'storm_since', until => :'storm_until',
@@ -448,9 +448,9 @@ from ash.compare(
 > 2. If this runs from queue workers, use `select ... for update skip locked` or partition workers by key range.
 > 3. Because ASH records waiting statements rather than the lock holder, check live `pg_locks` / `pg_blocking_pids()` or slow-transaction logs if a different statement held the row open.
 
-### Machine-readable report (`ash.report()`)
-
 <a id="machine-report"></a>
+
+### Machine-readable report (`ash.report()`)
 
 When an agent has no direct SQL connection, export one `jsonb` document with `ash.report()`:
 
@@ -460,7 +460,7 @@ select jsonb_pretty(ash.report(since => :'storm_since', until => :'storm_until',
 
 ![ash.report() machine-readable JSON output](assets/report.svg)
 
-`ash.report()` summarizes `aas_avg`, `aas_p99`, `aas_p999`, `aas_worst1m`, per-class top events (`cpu`, `io`, `ipc`, `lock`, `lwlock`, and Postgres 19 `buffer`), raw-backed `top_queryids_*`, and exact `coverage` bounds. `pg_ash` makes zero outbound LLM calls, so review any SQL text before sharing data outside your environment.
+`ash.report()` summarizes `aas_avg`, `aas_p99`, `aas_p999`, `aas_worst1m`, per-class top events (`cpu`, `io`, `ipc`, `lock`, `lwlock`, and Postgres 19 `buffer`), raw-backed `top_queryids_*`, and exact `coverage` bounds. `pg_ash` makes zero outbound LLM calls, and `ash.report()` emits only query IDs rather than SQL text; review query text from `ash.top()` or `ash.samples()` before sharing it outside your environment.
 
 ### Copy-paste agent prompt, blind trial, and lock lab
 
@@ -524,7 +524,7 @@ Raw samples live in a Skytools PGQ-style N-partition ring buffer (default `N = 3
 
 ### Optional unlogged raw ring
 
-Raw `ash.sample_*` partitions are **logged** by default so history survives crashes and replicates to standbys, and if you need lower primary WAL volume and can accept losing the raw ring on an unclean shutdown, you can switch to unlogged raw partitions:
+Raw `ash.sample_*` partitions are **logged** by default so history survives crashes and replicates to standbys. If you need lower primary WAL volume and accept losing raw history on an unclean shutdown, switch to unlogged raw partitions:
 
 ```sql
 select ash.set_sample_persistence('unlogged');
@@ -542,9 +542,9 @@ Rollup tables (`rollup_1m` and `rollup_1h`) always stay logged. On a crash or re
 - Administrative entrypoints (`start`, `stop`, `rebuild_partitions`, `set_sample_persistence`, `uninstall`, and state-changing `set_debug_logging`) raise SQLSTATE `25006` on a standby.
 - With the default **logged** ring, every reader works on a standby. With an **unlogged** ring, aggregate readers (`periods`, `aas`, `timeline`, `top`, `compare`, `report`, `chart`, `summary`, `status`) automatically serve from logged rollups while raw-only drills (`samples`, `decode_sample*`, and `query_id` filters) raise SQLSTATE `55000` with the remedy.
 
-## Storage and overhead
-
 <a id="retention-and-storage"></a>
+
+## Storage and overhead
 
 We measured `pg_ash 2.0` on an 8-vCPU dedicated AMD EPYC-Milan server running Postgres 18.7 (`cron.log_run = off`, 30.6 GiB RAM, local NVMe) across 10–100 active sessions, including 99.93% CPU saturation at 155k TPS. **Takeaway:** 1-second sampling uses ~0.22% of 8 cores, keeps workload TPS within 2% of control, drops zero samples, and writes 31–76 MiB/day of WAL.
 
@@ -567,9 +567,9 @@ At 100 active sessions (1s sampling), raw table growth is **46.0 MiB/day** (capp
 
 **Recommended defaults:** run 1-second sampling with `cron.log_run = off` on 4+ vCPU servers, or start at 15 seconds (`select ash.start('15 seconds');`) or unlogged raw partitions on 1–2 vCPU servers and tight WAL budgets. See [benchmarks/README.md](benchmarks/README.md) for the full matrix, `perf` flame graphs, and reproducible scripts.
 
-## Requirements and configuration
-
 <a id="requirements"></a>
+
+## Requirements and configuration
 
 Postgres 14 through 19 is supported. Neither `pg_cron` nor `pg_stat_statements` is required to install or analyze wait events:
 
@@ -615,10 +615,9 @@ select ash.start();
 
 Minute rollups must outlive the retired raw partition: `(num_partitions - 1) * rotation_period <= rollup_1m_retention_days`. `ash.rebuild_partitions()` and config updates reject unsafe geometry automatically.
 
-### Scheduling without `pg_cron`
-
 <a id="scheduling"></a>
-<a id="scheduling-without-pg_cron"></a>
+
+### Scheduling without `pg_cron`
 
 When `pg_cron` is absent, call `select ash.start('1 second');` to enable collection, then drive `call ash.run_take_sample();` from a persistent client loop anchored to a wall-clock deadline with `set statement_timeout = '500ms';`. Schedule maintenance against the primary:
 
@@ -637,7 +636,7 @@ alter system set cron.log_run = off; -- requires Postgres restart
 
 ### Debug logging
 
-Toggle per-session `RAISE LOG` output in `ash.take_sample()` when diagnosing connection-pooler mapping or sampler behavior:
+Toggle `RAISE LOG` output per sampled session in `ash.take_sample()` when diagnosing connection-pooler mapping or sampler behavior:
 
 ```sql
 select ash.set_debug_logging();     -- check current state
@@ -645,9 +644,9 @@ select ash.set_debug_logging(true); -- enable
 select ash.set_debug_logging(false);
 ```
 
-## Known limitations
-
 <a id="known-limits"></a>
+
+## Known limitations
 
 - **Sampling resolution:** 1-second sampling can miss sub-second bursts and cannot prove event ordering inside a second.
 - **Waiters vs blockers:** ASH records which statements waited on a lock; use `pg_locks` or `pg_blocking_pids()` to identify the blocking session or conflicting rows.

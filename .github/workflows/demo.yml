@@ -279,7 +279,7 @@ jobs:
             demos/out/*transcript.log
             demos/out/*stderr.log
             demos/out/window.env
-            demos/out/shots/*.ansi
+            demos/out/shots/**/*.ansi
             demos/out/raw/**
 
       - name: Teardown

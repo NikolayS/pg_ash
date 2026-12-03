@@ -345,7 +345,7 @@ if [ "$PROFILE" = "overview" ]; then
 periods	4.5	ash.periods() — multi-horizon triage	1m,1h,raw	select period, source, buckets_with_data, avg_aas, peak_aas, p99_aas from ash.periods($UNTIL);
 chart_zoom	5.5	ash.chart() — 1-minute spike zoom	Lock:transactionid,Lock:tuple,█,▓	select to_char(bucket_start, 'HH24:MI') as bucket, to_char(aas, '90.00') as aas, rtrim(chart) as chart from ash.chart(since => $STORM_SINCE, until => $STORM_UNTIL, bucket => '1 minute', n => 5, width => 66, color => true);
 summary_key	5.0	ash.summary() — one-call incident verdict	peak_aas,Lock:transactionid,pgbench_accounts	select metric, left(value, 76) as value from ash.summary(since => $STORM_SINCE, until => $STORM_UNTIL) where metric in ('avg_aas','peak_aas','p99_aas','top_wait_1','top_wait_2','top_query_1','top_query_2');
-report_compact	6.0	ash.report() — machine JSON for LLMs	aas_p99,lock_events,lock_queries,rollup_1m	select jsonb_pretty(jsonb_build_object('source', r->'coverage'->'source', 'aas_p99', r->'aas_p99', 'lock_events', r->'top_events_p99'->'lock', 'lock_queries', r->'top_queryids_p99'->'lock')) as report from ash.report(since => $STORM_SINCE, until => $STORM_UNTIL, n => 2) r;
+report_compact	6.0	ash.report() — machine JSON for LLMs	aas_p99,lock_events,lock_queries,rollup_1m	select jsonb_pretty(jsonb_build_object('source', r->'coverage'->'source', 'aas_p99', (r->'aas_p99') - array['buffer','lwlock','ipc'], 'lock_events', r->'top_events_p99'->'lock', 'lock_queries', r->'top_queryids_p99'->'lock')) as report from ash.report(since => $STORM_SINCE, until => $STORM_UNTIL, n => 2) r;
 OVERVIEW_EOF
 else
 ASH_SCENES="$ASH_SCENES" python3 - > "$REEL_TSV" <<'PY' || ash_die 1 "scenes.tsv is malformed"
@@ -494,7 +494,7 @@ done < "$REEL_TSV"
 #
 # The +6 is the per-scene chrome: narration \echo, its prompt, the typed
 # statement, one continuation line, the \g line, and the trailing prompt.
-REEL_ROWS=$(( MAX_SCENE_ROWS + 7 ))
+REEL_ROWS=$(( MAX_SCENE_ROWS + 10 ))
 [ "$REEL_ROWS" -lt 20 ] && REEL_ROWS=20
 [ "$REEL_ROWS" -gt "$ASH_ROWS" ] && REEL_ROWS="$ASH_ROWS"
 ash_log "pane: ${ASH_COLS}x${REEL_ROWS} (tallest scene ${MAX_SCENE_ROWS} lines, ceiling ASH_ROWS=$ASH_ROWS)"
@@ -557,7 +557,7 @@ cat > "$LAUNCH" <<LAUNCHEOF
 set -e
 printf '\033[2J\033[H'
 cat "$SPLASH_TXT"
-PSQLRC="$ASH_DEMO_DIR/lib/psqlrc.demo" exec psql \\
+INPUTRC=/dev/null EDITRC=/dev/null PSQLRC="$ASH_DEMO_DIR/lib/psqlrc.demo" exec psql \\
   -v SINCE="$ASH_SINCE" -v UNTIL="$ASH_UNTIL" \\
   -v BASE_SINCE="$ASH_BASE_SINCE" -v BASE_UNTIL="$ASH_BASE_UNTIL" \\
   -v STORM_SINCE="$ASH_STORM_SINCE" -v STORM_UNTIL="$ASH_STORM_UNTIL" \\
@@ -575,12 +575,12 @@ else
 fi
 
 rm -f "$CAST" "$TRANSCRIPT" "$STDERR_LOG"
-mkdir -p "$ASH_OUT/shots"
-rm -f "$ASH_OUT/shots"/*.ansi 2>/dev/null || true
+DRV_SHOT_DIR="$ASH_OUT/shots/${OUT_STEM}"
+mkdir -p "$DRV_SHOT_DIR"
+rm -f "$DRV_SHOT_DIR"/*.ansi 2>/dev/null || true
 
 ash_step "recording (${ASH_COLS}x${REEL_ROWS}, asciinema $ASCIINEMA_MAJOR)"
 T_REC0="$(ash_now_ms)"
-DRV_SHOT_DIR="$ASH_OUT/shots"
 drv_start "$SESSION_PREFIX" "$ASH_COLS" "$REEL_ROWS" \
   "asciinema rec --overwrite --idle-time-limit 3 $REC_GEO \
      --command '$LAUNCH 2> $STDERR_LOG' '$CAST'"
@@ -588,8 +588,8 @@ drv_start "$SESSION_PREFIX" "$ASH_COLS" "$REEL_ROWS" \
 # Wait for the FIRST prompt rather than sleeping. Until psql has printed
 # PROMPT1 there is no pane title, so this doubles as "psql actually started".
 if ! drv_wait_prompt "" 30000 >/dev/null; then
-  drv_shot "$ASH_OUT/shots/_startup.ansi" || true
-  cat "$ASH_OUT/shots/_startup.ansi" >&2 2>/dev/null || true
+  drv_shot "$DRV_SHOT_DIR/_startup.ansi" || true
+  cat "$DRV_SHOT_DIR/_startup.ansi" >&2 2>/dev/null || true
   ash_die 7 "psql never reached its first prompt inside tmux"
 fi
 

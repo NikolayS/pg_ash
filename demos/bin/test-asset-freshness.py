@@ -83,7 +83,8 @@ class AssetFreshnessTests(unittest.TestCase):
                             if tracked_noise:
                                 subprocess.run(['git', '-C', str(root), 'rm', '--cached', '-q', '--', name], check=True)
                 for name in ('assets/chart.svg', 'assets/status.png',
-                             'assets/ash_demo.gif', 'demos/scenes/scenes.tsv',
+                             'assets/ash_demo.gif', 'assets/ash_overview.gif',
+                             'assets/ash_overview.mp4', 'demos/scenes/scenes.tsv',
                              'devel/sql/ash-install.sql', 'sql/ash-install.sql',
                              'devel/scripts/ash_sql_chain.py', 'demos/Makefile',
                              'demos/bin/check-fixtures.sh',
