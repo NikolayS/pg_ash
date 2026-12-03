@@ -163,11 +163,6 @@ Right before tagging any prerelease or final release, use a release-stamp PR to
 promote the development SQL into released core SQL:
 
 1. Replace `sql/ash-install.sql` with `devel/sql/ash-install.sql`.
-   Regenerate `devel/sql/ash-install-standalone.sql` and promote it to
-   `sql/ash-install-standalone.sql` with
-   `python3 devel/scripts/build_standalone_installer.py --released` so
-   plain-SQL database drivers get a matching, psql-free installer alongside
-   `sql/ash-install.sql` (issue #323).
 2. For the first stamp of a new stable line, move
    `devel/sql/ash-X.Y-to-A.B.sql` to
    `sql/migrations/ash-X.Y-to-A.B.sql`. For a later prerelease or the final
@@ -182,9 +177,12 @@ promote the development SQL into released core SQL:
 6. Recreate `devel/sql/ash-install.sql` as a byte-identical copy of the
    `sql/ash-install.sql` promoted in step 1, in this same PR. Verify with
    `git diff HEAD:sql/ash-install.sql HEAD:devel/sql/ash-install.sql`
-   (empty output). The next cycle then begins with the baseline already
-   present, so no feature PR carries an ~8000-line copy alongside its own
-   change.
+   (empty output). Then run
+   `python3 devel/scripts/build_standalone_installer.py --released` so both
+   `sql/ash-install-standalone.sql` and `devel/sql/ash-install-standalone.sql`
+   are regenerated from the final stamped installers (issue #323). The next
+   cycle then begins with the baseline already present, so no feature PR
+   carries an ~8000-line copy alongside its own change.
    This baseline works after prerelease and final stamps. After a final stamp,
    `ash_sql_chain.py` requires byte identity before it appends the baseline.
    Full, re-apply, and pinned upgrade paths include it once.

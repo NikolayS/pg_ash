@@ -10,7 +10,7 @@ without psql meta-command preprocessing.
 This script deterministically generates `ash-install-standalone.sql` from
 `ash-install.sql` by resolving the standalone (`\\else`) branches to plain
 `begin;` / `commit;` statements and verifying that zero psql meta-commands
-remain outside SQL comments and string literals.
+or psql variable references remain outside SQL comments and string literals.
 """
 
 from __future__ import annotations
@@ -67,13 +67,58 @@ FOOTER_WRAPPER_BLOCK = (
 )
 
 DOLLAR_TAG_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
-PSQL_VAR_RE = re.compile(r"(?<!:):['\"]?[A-Za-z_][A-Za-z0-9_]*['\"]?")
+PSQL_VAR_RE = re.compile(
+    r"(?<!:):(?:"
+    r"\?[A-Za-z_][A-Za-z0-9_]*"
+    r"|'[A-Za-z_][A-Za-z0-9_]*'"
+    r'|"[A-Za-z_][A-Za-z0-9_]*"'
+    r"|[A-Za-z_][A-Za-z0-9_]*"
+    r")"
+)
+VERSION_DETAIL_RE = re.compile(
+    r"^(?P<major>0|[1-9][0-9]*)\.(?P<minor>0|[1-9][0-9]*)"
+    r"(?:-(?P<stage>alpha|beta|rc)(?P<num>[1-9][0-9]*))?$"
+)
+
+
+def requires_standalone(version: str) -> bool:
+    """Return True for releases that must ship sql/ash-install-standalone.sql.
+
+    #323 landed after v2.0-rc3, so 2.0 final, 2.0-rc4+, and every >= 2.1
+    release must publish a matching sql/ash-install-standalone.sql.
+    """
+    match = VERSION_DETAIL_RE.fullmatch(version)
+    if match is None:
+        return False
+    major = int(match.group("major"))
+    minor = int(match.group("minor"))
+    if (major, minor) > (2, 0):
+        return True
+    if (major, minor) < (2, 0):
+        return False
+    stage = match.group("stage")
+    if stage is None:
+        return True  # 2.0 final
+    if stage == "rc" and int(match.group("num")) >= 4:
+        return True
+    return False
+
+
+def _preceded_by_single_colon(sql: str, pos: int) -> bool:
+    return pos > 0 and sql[pos - 1] == ":" and not (pos >= 2 and sql[pos - 2] == ":")
+
+
+QUOTED_PSQL_VAR_RE = re.compile(
+    r":(?:'[A-Za-z_][A-Za-z0-9_]*'|\"[A-Za-z_][A-Za-z0-9_]*\")"
+)
 
 
 def strip_sql_comments_and_literals(sql: str) -> str:
     """Replace comments, string literals, and dollar-quoted bodies with spaces.
 
-    Preserves newlines so line numbers remain exact for error reporting.
+    Preserves newlines so line numbers remain exact for error reporting, and
+    keeps psql quoted variable interpolations (`:'var'`, `:"ident"`) visible
+    so `assert_no_psql_metacommands` catches them.
     """
     out: list[str] = []
     i = 0
@@ -81,6 +126,15 @@ def strip_sql_comments_and_literals(sql: str) -> str:
     while i < n:
         ch = sql[i]
         nxt = sql[i + 1] if i + 1 < n else ""
+
+        # Preserve psql quoted variable interpolations (:'var' / :"ident") whole
+        # so neither quote starts a SQL string/identifier scan.
+        if ch == ":" and not (i > 0 and sql[i - 1] == ":"):
+            qmatch = QUOTED_PSQL_VAR_RE.match(sql, i)
+            if qmatch:
+                out.append(qmatch.group(0))
+                i = qmatch.end()
+                continue
 
         # Single-line comment: -- ... \n
         if ch == "-" and nxt == "-":
@@ -140,7 +194,8 @@ def strip_sql_comments_and_literals(sql: str) -> str:
             continue
 
         # Standard single-quoted string literal: '...'
-        if ch == "'":
+        # Preserve psql :'var' interpolation intact so PSQL_VAR_RE detects it.
+        if ch == "'" and not _preceded_by_single_colon(sql, i):
             out.append(" ")
             i += 1
             closed = False
@@ -163,7 +218,8 @@ def strip_sql_comments_and_literals(sql: str) -> str:
             continue
 
         # Double-quoted identifier: "..."
-        if ch == '"':
+        # Preserve psql :"ident" interpolation intact so PSQL_VAR_RE detects it.
+        if ch == '"' and not _preceded_by_single_colon(sql, i):
             out.append(" ")
             i += 1
             closed = False
@@ -186,7 +242,10 @@ def strip_sql_comments_and_literals(sql: str) -> str:
             continue
 
         # Dollar-quoted string literal: $tag$ ... $tag$
-        if ch == "$":
+        # Do not match `$` embedded inside an unquoted identifier (e.g. foo$bar$baz).
+        if ch == "$" and (
+            i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] in ("_", "$"))
+        ):
             match = DOLLAR_TAG_RE.match(sql, i)
             if match:
                 tag = match.group(0)
@@ -207,9 +266,7 @@ def strip_sql_comments_and_literals(sql: str) -> str:
 def assert_no_psql_metacommands(sql: str, *, label: str = "standalone SQL") -> None:
     """Fail if any psql backslash meta-command or psql variable appears in SQL."""
     stripped = strip_sql_comments_and_literals(sql)
-    for lineno, line in enumerate(stripped.splitlines(), 1):
-        # Any unquoted/uncommented backslash at line start or standalone token
-        # (for example \set, \gset, \if, \else, \endif, \unset, \i, \ir).
+    for lineno, line in enumerate(stripped.split("\n"), 1):
         if "\\" in line:
             raise ValueError(
                 f"{label}:{lineno}: unexpected backslash / psql meta-command "
@@ -218,8 +275,6 @@ def assert_no_psql_metacommands(sql: str, *, label: str = "standalone SQL") -> N
         var_match = PSQL_VAR_RE.search(line)
         if var_match:
             token = var_match.group(0)
-            # Ignore PL/pgSQL := (cannot match because regex requires letter after :)
-            # and PostgreSQL type casts :: (excluded by negative lookbehind).
             raise ValueError(
                 f"{label}:{lineno}: unexpected psql variable reference {token!r}"
             )
@@ -227,6 +282,9 @@ def assert_no_psql_metacommands(sql: str, *, label: str = "standalone SQL") -> N
 
 def generate_standalone_text(source_text: str, *, source_label: str = "ash-install.sql") -> str:
     """Transform `ash-install.sql` text into plain-SQL standalone installer text."""
+    if "\r" in source_text:
+        raise ValueError(f"{source_label}: CR/CRLF line endings are not permitted; use LF")
+
     header_count = source_text.count(HEADER_WRAPPER_BLOCK)
     if header_count != 1:
         raise ValueError(
@@ -249,12 +307,16 @@ def generate_standalone_text(source_text: str, *, source_label: str = "ash-insta
     return result
 
 
+def read_exact_utf8(path: Path) -> str:
+    return path.read_bytes().decode("utf-8")
+
+
 def verify_pair(source: Path, target: Path, *, check_only: bool) -> str:
     if not source.exists():
         raise ValueError(f"source installer missing: {source}")
     source_version = ash_sql_chain.install_version(source)
     expected = generate_standalone_text(
-        source.read_text(encoding="utf-8"),
+        read_exact_utf8(source),
         source_label=source.as_posix(),
     )
 
@@ -264,7 +326,7 @@ def verify_pair(source: Path, target: Path, *, check_only: bool) -> str:
                 f"standalone installer missing: {target} "
                 "(run: python3 devel/scripts/build_standalone_installer.py)"
             )
-        actual = target.read_text(encoding="utf-8")
+        actual = read_exact_utf8(target)
         if actual != expected:
             raise ValueError(
                 f"{target} is out of date with {source} "
@@ -282,7 +344,7 @@ def verify_pair(source: Path, target: Path, *, check_only: bool) -> str:
         )
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(expected, encoding="utf-8")
+    target.write_bytes(expected.encode("utf-8"))
     target_version = ash_sql_chain.install_version(target)
     if target_version != source_version:
         raise ValueError(
@@ -319,7 +381,18 @@ def main() -> int:
         pairs.append((args.input, args.output))
     else:
         pairs.append((DEVEL_SOURCE, DEVEL_STANDALONE))
-        if args.released or (args.check and RELEASED_STANDALONE.exists()):
+        check_released = False
+        if args.released:
+            check_released = True
+        elif args.check and (
+            RELEASED_STANDALONE.exists()
+            or (
+                RELEASED_SOURCE.exists()
+                and requires_standalone(ash_sql_chain.install_version(RELEASED_SOURCE))
+            )
+        ):
+            check_released = True
+        if check_released:
             pairs.append((RELEASED_SOURCE, RELEASED_STANDALONE))
 
     try:

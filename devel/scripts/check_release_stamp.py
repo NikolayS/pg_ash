@@ -41,7 +41,10 @@ def check_release_stamp(tag: str, payload: Path) -> str:
 
     standalone = payload.with_name("ash-install-standalone.sql")
     standalone_note = ""
-    if standalone.exists():
+    if payload.name == "ash-install.sql" and (
+        standalone.exists()
+        or build_standalone_installer.requires_standalone(expected_version)
+    ):
         build_standalone_installer.verify_pair(payload, standalone, check_only=True)
         standalone_note = f" and {standalone.name}"
 
