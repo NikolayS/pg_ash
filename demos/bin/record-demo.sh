@@ -51,22 +51,46 @@ ASH_DEMO_DIR_DEFAULT="$(cd "$HERE/.." && pwd -P)"
 # and it costs 20. Without this flag every tweak to the composite pays for a
 # fresh recording, which is how people stop tweaking.
 RENDER_ONLY=0
-for arg in "$@"; do
-  case "$arg" in
+PROFILE="incident"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --render-only) RENDER_ONLY=1 ;;
+    --profile)
+      shift
+      [ "$#" -gt 0 ] || { printf 'record-demo: --profile requires an argument\n' >&2; exit 1; }
+      PROFILE="$1"
+      ;;
+    --profile=*) PROFILE="${1#--profile=}" ;;
     -h|--help) sed -n '2,12p' "$0" | cut -c3-; exit 0 ;;
-    *) printf 'record-demo: unknown option %s\n' "$arg" >&2; exit 1 ;;
+    *) printf 'record-demo: unknown option %s\n' "$1" >&2; exit 1 ;;
   esac
+  shift
 done
 
+case "$PROFILE" in
+  incident)
+    OUT_STEM="ash_demo"
+    CHROME_TITLE="pg_ash 2.0 — incident investigation"
+    ;;
+  overview)
+    OUT_STEM="ash_overview"
+    CHROME_TITLE="pg_ash 2.0 — triage & LLM report"
+    ;;
+  *)
+    printf 'record-demo: unknown profile %s (want: incident, overview)\n' "$PROFILE" >&2
+    exit 1
+    ;;
+esac
+
 SESSION_PREFIX="${ASH_DEMO_SESSION:-ash-demo}"
-CAST="$ASH_OUT/ash_demo.cast"
-TERM_GIF="$ASH_OUT/term.gif"
-PLATE="$ASH_OUT/chrome_plate.png"
-GIF="$ASH_ASSETS/ash_demo.gif"
-MP4="$ASH_ASSETS/ash_demo.mp4"
-TRANSCRIPT="$ASH_OUT/transcript.log"
-STDERR_LOG="$ASH_OUT/stderr.log"
+CAST="$ASH_OUT/${OUT_STEM}.cast"
+TERM_GIF="$ASH_OUT/${OUT_STEM}_term.gif"
+PLATE="$ASH_OUT/${OUT_STEM}_chrome_plate.png"
+PALETTE_PNG="$ASH_OUT/${OUT_STEM}_palette.png"
+GIF="$ASH_ASSETS/${OUT_STEM}.gif"
+MP4="$ASH_ASSETS/${OUT_STEM}.mp4"
+TRANSCRIPT="$ASH_OUT/${OUT_STEM}_transcript.log"
+STDERR_LOG="$ASH_OUT/${OUT_STEM}_stderr.log"
 GIF_BUDGET_BYTES="${ASH_GIF_BUDGET:-716800}"   # 700 KB
 
 cleanup() {
@@ -224,6 +248,7 @@ t = json.load(open(os.environ['ASH_THEME']))['reel']
 # innocent parenthesis.
 print("REEL_FONT_SIZE=%d" % int(round(float(t['font_size']))))
 print("REEL_LINE_HEIGHT=%s" % t['line_height'])
+print("REEL_CHROME_SCALE=%.3f" % (float(t['font_size']) / 14.0))
 PY
 )" || ash_die 6 "could not read reel metrics from $ASH_THEME"
 
@@ -303,20 +328,24 @@ if [ -f "$ASH_DEMO_DIR/lib/scenes.sh" ]; then
     ash_warn "lib/scenes.sh does not parse — skipping its validation pass"
   fi
 fi
-[ -f "$ASH_SCENES" ] || ash_die 1 "scene file missing: $ASH_SCENES"
+SCENE_SRC="$ASH_SCENES"
+if [ "$PROFILE" = "overview" ]; then
+  SCENE_SRC="$ASH_DEMO_DIR/scenes/overview.tsv"
+fi
+[ -f "$SCENE_SRC" ] || ash_die 1 "scene file missing: $SCENE_SRC"
 
 # Belt and braces on the removed-v1.x-reader rule. Cheap, and it is the check
 # that would have caught the landing page still advertising a reader 2.0 deleted.
 # The banned names are assembled here rather than written out, because "no
 # occurrence anywhere under demos/" includes this file's own source.
 BANNED_RE="top_$(printf 'waits')|query_$(printf 'waits')|top_by_$(printf 'type')|timeline_$(printf 'chart')"
-grep -Ev '^[[:space:]]*#' "$ASH_SCENES" > "$ASH_OUT/_scenes.nocomment"
+grep -Ev '^[[:space:]]*#' "$SCENE_SRC" > "$ASH_OUT/_scenes.nocomment"
 if [ "$(grep -Ec "$BANNED_RE" "$ASH_OUT/_scenes.nocomment" || true)" -gt 0 ]; then
-  ash_die 1 "$ASH_SCENES references a reader removed in 2.0"
+  ash_die 1 "$SCENE_SRC references a reader removed in 2.0"
 fi
 
-REEL_TSV="$ASH_OUT/reel.tsv"
-ASH_SCENES="$ASH_SCENES" python3 - > "$REEL_TSV" <<'PY' || ash_die 1 "scenes.tsv is malformed"
+REEL_TSV="$ASH_OUT/${OUT_STEM}_reel.tsv"
+ASH_SCENES="$SCENE_SRC" python3 - > "$REEL_TSV" <<'PY' || ash_die 1 "$SCENE_SRC is malformed"
 import os, sys
 rows = []
 for lineno, raw in enumerate(open(os.environ['ASH_SCENES'], encoding='utf-8'), 1):
@@ -348,7 +377,7 @@ for order_i, name, hold_f, title, markers, sql in reel:
     sys.stdout.write('\t'.join([name, repr(hold_f), title, markers, sql]) + '\n')
 PY
 REEL_COUNT="$(grep -c . "$REEL_TSV" || true)"
-ash_log "reel: $REEL_COUNT scenes from $(basename "$ASH_SCENES")"
+ash_log "reel ($PROFILE): $REEL_COUNT scenes"
 
 # expand_sql <mode> <sql>
 #   literal — substitute the quoted absolute timestamp (scripted preflight)
@@ -397,7 +426,7 @@ scene_terminator() {
       # reel whose columns are not self-evident — without `bucket  aas  chart` a
       # viewer sees two unlabelled number columns next to the bars.
       if [ "$PSQL_MAJOR" -ge 16 ]; then
-        printf "%s" "\\g (format=unaligned fieldsep='  ')"
+        printf "%s" ":color"
       else
         # Pre-16 psql: no parenthesised \g options. Switch the format, run, and
         # switch back — psql executes backslash commands left to right, so the
@@ -423,6 +452,7 @@ else
 ash_step "preflight: executing $REEL_COUNT scenes scripted"
 mkdir -p "$ASH_OUT/preflight"
 MAX_SCENE_ROWS=0
+MAX_NEEDED_ROWS=0
 while IFS=$'\t' read -r name hold title markers sql; do
   [ -n "$name" ] || continue
   pf="$ASH_OUT/preflight/$name.raw"
@@ -437,34 +467,32 @@ while IFS=$'\t' read -r name hold title markers sql; do
   fi
   vfy_scene "$pf" "$name" "$markers" "$ASH_COLS"
 
-  # ROW budget. The still path can be any height; the reel cannot — a scene
-  # taller than the pane scrolls its own header off the top, and the header is
-  # usually where the marker lives. (ash.chart's legend names the wait events;
-  # lose it and the flagship frame is a bar chart with no key.) Reserve six
-  # lines for the narration \echo, its prompt, the typed statement and its
-  # continuation, and the trailing prompt.
   rows_used="$(grep -c '' "$pf" || true)"
-  rows_budget=$(( ASH_ROWS - 6 ))
-  if [ "${rows_used:-0}" -gt "$rows_budget" ]; then
-    ash_die 5 "preflight: scene '$name' is $rows_used lines, over the reel budget of $rows_budget (ASH_ROWS=$ASH_ROWS); coarsen the bucket or lower n"
+  sql_disp="$(expand_sql psqlvar "$sql")"
+  term_disp="$(scene_terminator "$sql")"
+  # drv_submit wraps SQL on word boundaries (~ASH_COLS - 18 cols per line).
+  sql_wrap=$(( ASH_COLS - 18 ))
+  [ "$sql_wrap" -lt 40 ] && sql_wrap=40
+  sql_chars=$(( ${#sql_disp} + ${#term_disp} + 7 ))
+  sql_lines=$(( (sql_chars + sql_wrap - 1) / sql_wrap ))
+  [ "$sql_lines" -lt 1 ] && sql_lines=1
+  # Unaligned (:color) omits table borders and (N rows) footer; aligned adds borders + footer + blank.
+  extra_chrome=3
+  [ -z "$term_disp" ] && extra_chrome=6
+  needed_rows=$(( rows_used + sql_lines + extra_chrome ))
+  if [ "$needed_rows" -gt "$ASH_ROWS" ]; then
+    ash_die 5 "preflight: scene '$name' needs $needed_rows rows (${rows_used} out + ${sql_lines} sql + ${extra_chrome} chrome), over ASH_ROWS=$ASH_ROWS"
   fi
   [ "${rows_used:-0}" -gt "$MAX_SCENE_ROWS" ] && MAX_SCENE_ROWS="$rows_used"
-  ash_log "preflight ok: $name  (${rows_used} lines)"
+  [ "$needed_rows" -gt "$MAX_NEEDED_ROWS" ] && MAX_NEEDED_ROWS="$needed_rows"
+  ash_log "preflight ok: $name  (${rows_used} lines, ${needed_rows} total rows)"
 done < "$REEL_TSV"
 
-# Size the pane to the CONTENT, not to a fixed 30 rows.
-#
-# Every unused row is dead pixels in every frame of the GIF, and the GIF budget
-# is 700 KB. At 30 rows the reel came out at 822 KB with a third of the frame
-# empty; sized to the tallest scene it lands comfortably under budget with no
-# loss of information. ASH_ROWS remains the CEILING, never the target.
-#
-# The +6 is the per-scene chrome: narration \echo, its prompt, the typed
-# statement, one continuation line, the \g line, and the trailing prompt.
-REEL_ROWS=$(( MAX_SCENE_ROWS + 6 ))
+# Size the pane tightly to the tallest scene (zero clipping, minimal dead space).
+REEL_ROWS=$(( MAX_NEEDED_ROWS + 1 ))
 [ "$REEL_ROWS" -lt 18 ] && REEL_ROWS=18
 [ "$REEL_ROWS" -gt "$ASH_ROWS" ] && REEL_ROWS="$ASH_ROWS"
-ash_log "pane: ${ASH_COLS}x${REEL_ROWS} (tallest scene ${MAX_SCENE_ROWS} lines, ceiling ASH_ROWS=$ASH_ROWS)"
+ash_log "pane: ${ASH_COLS}x${REEL_ROWS} (tallest scene ${MAX_SCENE_ROWS} lines / ${MAX_NEEDED_ROWS} total, ceiling ASH_ROWS=$ASH_ROWS)"
 
 # ===========================================================================
 # 7. Record
@@ -472,11 +500,12 @@ ash_log "pane: ${ASH_COLS}x${REEL_ROWS} (tallest scene ${MAX_SCENE_ROWS} lines, 
 # The splash banner is load-bearing, not decoration: GitHub freezes frame 1 of
 # an embedded GIF as its thumbnail, so frame 1 has to say what the project is.
 # Sized to ASH_COLS, generated (never hardcoded at 138 chars like the old one).
-SPLASH_TXT="$ASH_OUT/splash.ansi"
-ASH_COLS="$ASH_COLS" ASH_THEME="$ASH_THEME" ASH_VERSION_STR="${ASH_ASH_VERSION:-2.0}" \
+SPLASH_TXT="$ASH_OUT/${OUT_STEM}_splash.ansi"
+ASH_COLS="$ASH_COLS" ASH_THEME="$ASH_THEME" ASH_PROFILE="$PROFILE" ASH_VERSION_STR="${ASH_ASH_VERSION:-2.0}" \
 python3 - > "$SPLASH_TXT" <<'PY'
 import json, os, sys
 cols = int(os.environ['ASH_COLS'])
+profile = os.environ.get('ASH_PROFILE', 'incident')
 t = json.load(open(os.environ['ASH_THEME']))
 E = '\x1b'
 def sgr(hexs):
@@ -484,22 +513,27 @@ def sgr(hexs):
     return "%s[38;2;%d;%d;%dm" % ((E,) + tuple(int(h[i:i+2], 16) for i in (0, 2, 4)))
 RESET  = E + '[0m'
 accent = sgr(t['ui']['prompt_accent'])
-# ui.dim, not ui.prompt_dim: prompt_dim (#6272A4) is a blue-grey sized for a
-# one-character prompt marker and reads as barely-there when a whole sentence is
-# set in it against ui.bg. ui.dim (#7F949B) is the theme's "secondary text" role.
 dim    = sgr(t['ui']['dim'])
 fg     = sgr(t['ui']['fg'])
 inner  = cols - 2
-body = [
-    ("", fg),
-    ("  pg_ash  —  Active Session History for Postgres", accent),
-    ("", fg),
-    ("  The spike is gone. What was Postgres waiting for?", fg),
-    ("  Find the window. Rank waits. Identify affected statements.", fg),
-    ("", fg),
-    ("  Real samples. Compressed timeline. No edited query results.", dim),
-    ("", fg),
-]
+if profile == 'overview':
+    body = [
+        ("", fg),
+        ("  pg_ash 2.0  —  Multi-Horizon Triage & LLM Report", accent),
+        ("", fg),
+        ("  ash.periods()  ->  ash.chart()  ->  ash.summary()  ->  ash.report() JSON", fg),
+        ("  1s raw ring + 30-day 1m rollups + 5-year 1h rollups. Zero bloat.", dim),
+        ("", fg),
+    ]
+else:
+    body = [
+        ("", fg),
+        ("  pg_ash 2.0  —  Active Session History for Postgres", accent),
+        ("", fg),
+        ("  Pure SQL. No C extension. Works on RDS, Cloud SQL, AlloyDB, Supabase, Neon.", fg),
+        ("  The spike is gone — find what Postgres was waiting for.", dim),
+        ("", fg),
+    ]
 out = [accent + '╭' + '─' * inner + '╮' + RESET]
 for text, colour in body:
     pad = inner - len(text)
@@ -518,7 +552,7 @@ cat > "$LAUNCH" <<LAUNCHEOF
 set -e
 printf '\033[2J\033[H'
 cat "$SPLASH_TXT"
-PSQLRC="$ASH_DEMO_DIR/lib/psqlrc.demo" exec psql \\
+INPUTRC=/dev/null EDITRC=/dev/null PSQLRC="$ASH_DEMO_DIR/lib/psqlrc.demo" exec psql \\
   -v SINCE="$ASH_SINCE" -v UNTIL="$ASH_UNTIL" \\
   -v BASE_SINCE="$ASH_BASE_SINCE" -v BASE_UNTIL="$ASH_BASE_UNTIL" \\
   -v STORM_SINCE="$ASH_STORM_SINCE" -v STORM_UNTIL="$ASH_STORM_UNTIL" \\
@@ -536,21 +570,21 @@ else
 fi
 
 rm -f "$CAST" "$TRANSCRIPT" "$STDERR_LOG"
-mkdir -p "$ASH_OUT/shots"
-rm -f "$ASH_OUT/shots"/*.ansi 2>/dev/null || true
+DRV_SHOT_DIR="$ASH_OUT/shots/${OUT_STEM}"
+mkdir -p "$DRV_SHOT_DIR"
+rm -f "$DRV_SHOT_DIR"/*.ansi 2>/dev/null || true
 
 ash_step "recording (${ASH_COLS}x${REEL_ROWS}, asciinema $ASCIINEMA_MAJOR)"
 T_REC0="$(ash_now_ms)"
-DRV_SHOT_DIR="$ASH_OUT/shots"
 drv_start "$SESSION_PREFIX" "$ASH_COLS" "$REEL_ROWS" \
-  "asciinema rec --overwrite --idle-time-limit 3 $REC_GEO \
+  "asciinema rec --overwrite --idle-time-limit 8 $REC_GEO \
      --command '$LAUNCH 2> $STDERR_LOG' '$CAST'"
 
 # Wait for the FIRST prompt rather than sleeping. Until psql has printed
 # PROMPT1 there is no pane title, so this doubles as "psql actually started".
 if ! drv_wait_prompt "" 30000 >/dev/null; then
-  drv_shot "$ASH_OUT/shots/_startup.ansi" || true
-  cat "$ASH_OUT/shots/_startup.ansi" >&2 2>/dev/null || true
+  drv_shot "$DRV_SHOT_DIR/_startup.ansi" || true
+  cat "$DRV_SHOT_DIR/_startup.ansi" >&2 2>/dev/null || true
   ash_die 7 "psql never reached its first prompt inside tmux"
 fi
 
@@ -559,23 +593,27 @@ fi
 drv_hold 1.6
 
 # --- the investigation ------------------------------------------------------
-# One \echo of narration, then the scene. The narration turns four
-# query results into an investigation: locate -> wait -> query -> baseline.
-NARRATION_status='-- Q0: is pg_ash collecting? no pg_cron here, so: external scheduler'
-NARRATION_periods='-- Q1: triage. how much history is there, and is this a spike?'
-NARRATION_chart='-- 1. The incident ended. Find the spike in the stored history.'
-NARRATION_top_event='-- 2. Lock waits dominate this incident window.'
-NARRATION_top_query='-- 3. These statements experienced the selected lock wait.'
-NARRATION_compare='-- 4. Compare the incident with a calm baseline.'
+# Clear the screen cleanly before each scene so every query and table gets a
+# crisp, uncluttered frame without half-scrolled output from earlier steps.
+NARRATION_status='-- Check sampling status, retention, and rollup health.'
+NARRATION_periods='-- 1. Triage every horizon (1m to 1mo) across raw, 1m, and 1h tiers.'
+NARRATION_chart='-- 1. When did load spike?'
+NARRATION_chart_zoom='-- 2. Zoom into the 5-minute spike at 1-minute resolution.'
+NARRATION_top_event='-- 2. What were sessions waiting for?'
+NARRATION_top_query='-- 3. Which query hit Lock:transactionid?'
+NARRATION_compare='-- 4. How did the spike compare to baseline?'
+NARRATION_summary_key='-- 3. One-call human summary of the incident window.'
+NARRATION_report_compact='-- 4. Machine-readable JSON report for LLMs and monitoring.'
 
 while IFS=$'\t' read -r name hold title markers sql; do
   [ -n "$name" ] || continue
+  drv_clear
   eval "narr=\${NARRATION_$name:-}"
-  [ -n "$narr" ] && drv_note "$narr" 0.7
+  [ -n "$narr" ] && drv_note "$narr" 0.3
   body="$(expand_sql psqlvar "$sql")"
   term="$(scene_terminator "$sql")"
-  # When a \g terminator is used the statement must NOT also carry a `;`,
-  # or psql executes it before reaching the backslash command.
+  # When a \g or :color terminator is used the statement must NOT also carry a `;`,
+  # or psql executes it before reaching the terminator.
   if [ -n "$term" ]; then
     case "$body" in *\;) body="${body%;}" ;; esac
   fi
@@ -584,11 +622,20 @@ while IFS=$'\t' read -r name hold title markers sql; do
   DRV_HOLD="$hold" \
   DRV_TERMINATOR="$term" \
     drv_run "$name"
+  # Anti-clipping check: verify the scene's narration comment did not scroll off.
+  if [ -n "$narr" ] && ! grep -Fq -- "$narr" "$DRV_SHOT_DIR/$name.ansi"; then
+    ash_die 5 "scene '$name' scrolled its narration line off the top of the ${ASH_COLS}x${REEL_ROWS} pane"
+  fi
 done < "$REEL_TSV"
 
 # --- closing lines ----------------------------------------------------------
-drv_note '-- Evidence: lock contention. The waiting query does not identify its blocker.' 2.0
-drv_note '-- Next: inspect transaction scope. Reproduce a change with the lock lab.' 3.0
+if [ "$PROFILE" = "overview" ]; then
+  drv_note '-- Give ash.report() or read-only SQL access to any LLM or coding agent.' 2.0
+  drv_note '-- Self-documenting via pg_proc comments. Pure SQL, zero external agents.' 3.0
+else
+  drv_note '-- Found in 4 SQL queries: Lock:transactionid contention on UPDATE pgbench_accounts.' 2.0
+  drv_note '-- pg_ash 2.0: pure SQL, zero bloat, Postgres 14-19.' 3.0
+fi
 
 prev="$(drv_title)"
 drv_type '\q'
@@ -661,7 +708,7 @@ agg -q \
   --line-height "$REEL_LINE_HEIGHT" \
   --theme "$AGG_THEME" \
   --fps-cap "${ASH_AGG_FPS:-12}" \
-  --idle-time-limit "${ASH_AGG_IDLE:-3.0}" \
+  --idle-time-limit "${ASH_AGG_IDLE:-8.0}" \
   --last-frame-duration 3 \
   "$CAST" "$TERM_GIF" || ash_die 6 "agg failed"
 
@@ -677,14 +724,13 @@ ash_log "agg terminal raster: ${TERM_W}x${TERM_H}"
 # implementation of §3.3. If it is absent or does not speak this CLI we fall
 # back to an equivalent generator written from the same theme file, so the reel
 # never blocks on the render plane.
-CHROME_TITLE="pg_ash 2.0"
 chrome_ok=0
 if [ -f "$ASH_DEMO_DIR/render/chrome.py" ]; then
   # render/chrome.py prints a sourceable geometry summary so the overlay origin
   # is never recomputed here — the plate and the composite cannot disagree.
   if CHROME_GEOM="$(python3 "$ASH_DEMO_DIR/render/chrome.py" \
        --theme "$ASH_THEME" --inner "${TERM_W}x${TERM_H}" \
-       --metrics reel --title "$CHROME_TITLE" \
+       --metrics reel --scale "${REEL_CHROME_SCALE:-1.0}" --title "$CHROME_TITLE" \
        --font "$ASH_FONT_DIR/JetBrainsMono-Regular.ttf" -o "$PLATE" 2>/dev/null)"; then
     chrome_ok=1
     # shellcheck disable=SC2086
@@ -816,7 +862,6 @@ FILTER="[1:v][0:v]overlay=x=${OX}:y=${OY}:format=rgb:shortest=1[v]"
 # stream, and overlay's base input is the plate, so without it the filter graph
 # never ends: the first attempt OOM-killed ffmpeg buffering frames for
 # palettegen, the second ran for seven minutes producing nothing.
-PALETTE_PNG="$ASH_OUT/palette.png"
 ffmpeg -y -v error -i "$TERM_GIF" -loop 1 -i "$PLATE" \
   -filter_complex "${FILTER};[v]palettegen=max_colors=256:stats_mode=full" \
   -frames:v 1 "$PALETTE_PNG" || ash_die 6 "ffmpeg palettegen failed"

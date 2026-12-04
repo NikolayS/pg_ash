@@ -1,0 +1,9 @@
+# overview.tsv — scene list for the secondary multi-horizon & LLM report reel
+# (assets/ash_overview.gif / .mp4). Same 6-column TSV format and rules as
+# scenes.tsv so both reels are validated uniformly.
+#
+# name	hold	reel_order	title	markers	sql
+periods	4.5	1	ash.periods() — multi-horizon triage	1m,1h,raw	select period, source, buckets_with_data, avg_aas, peak_aas, p99_aas from ash.periods($UNTIL);
+chart_zoom	5.5	2	ash.chart() — 1-minute spike zoom	Lock:transactionid,Lock:tuple,█,▓	select to_char(bucket_start, 'HH24:MI') as bucket, to_char(aas, '90.00') as aas, rtrim(chart) as chart from ash.chart(since => $STORM_SINCE, until => $STORM_UNTIL, bucket => '1 minute', n => 5, width => 66, color => true);
+summary_key	5.0	3	ash.summary() — one-call incident verdict	peak_aas,Lock:transactionid,pgbench_accounts	select metric, left(value, 76) as value from ash.summary(since => $STORM_SINCE, until => $STORM_UNTIL) where metric in ('avg_aas','peak_aas','p99_aas','top_wait_1','top_wait_2','top_query_1','top_query_2');
+report_compact	6.0	4	ash.report() — machine JSON for LLMs	aas_p99,locks,queries,rollup_1m	select jsonb_pretty(jsonb_build_object('source', r->'coverage'->'source', 'aas_p99', (r->'aas_p99') - array['io','ipc','lwlock','buffer'], 'locks', r->'top_events_p99'->'lock', 'queries', r->'top_queryids_p99'->'lock')) as report from ash.report($STORM_SINCE, $STORM_UNTIL, n => 2) r;

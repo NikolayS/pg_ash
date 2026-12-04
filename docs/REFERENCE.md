@@ -7,7 +7,7 @@ Start with an [agent-led incident investigation](../README.md#investigate-an-inc
 - [Admin API](#admin-api) and [scheduling](#scheduling)
 - [Retention](#retention-and-storage) and [privileges](#privileges)
 - [Requirements](#requirements) and [known limits](#known-limits)
-- [Upgrade from an existing installation](#upgrade-to-20-rc-2)
+- [Upgrade from an existing installation](#upgrade-to-20-rc-3)
 
 ## Reader API
 
@@ -686,9 +686,10 @@ Postgres.
   scheduler health independently. The `ash.timeline()` catalog comment describes
   these buckets as “no stored observation”; the function returns `NULL` AAS and
   does not store heartbeats.
-- Sampling generates WAL, but pg_ash does not currently ship a maintained 2.0
-  benchmark for a portable per-sample estimate. Measure WAL on the target
-  workload.
+- Sampling generates WAL (measured at 31–76 MiB/day across 10–100 active
+  sessions at 1-second logged cadence on PostgreSQL 18.7 with
+  `cron.log_run = off`; see [benchmarks/README.md](../benchmarks/README.md)).
+  Measure WAL on your target workload.
 - `sample_ts` is `int4` seconds since 2026-01-01 UTC; the horizon is around
   2094. `ash.status()` exposes remaining epoch seconds.
 - Advisory-lock squat DoS is possible for roles that can intentionally hold

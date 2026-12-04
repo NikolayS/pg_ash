@@ -66,9 +66,9 @@ DRV_SESSION_SEQUENCE=0
 # are faster, because the 2.0 scene SQL is much longer than the v1.x one-liners
 # and at the old pacing a single statement cost twelve seconds of reel. This is
 # a brisk touch-typist (~40 cps) rather than a leisurely one (~18 cps).
-DRV_TYPE_MIN_MS="${DRV_TYPE_MIN_MS:-9}"
-DRV_TYPE_MAX_MS="${DRV_TYPE_MAX_MS:-34}"
-DRV_TYPE_PUNCT_MS="${DRV_TYPE_PUNCT_MS:-55}"    # clause-boundary breath
+DRV_TYPE_MIN_MS="${DRV_TYPE_MIN_MS:-4}"
+DRV_TYPE_MAX_MS="${DRV_TYPE_MAX_MS:-12}"
+DRV_TYPE_PUNCT_MS="${DRV_TYPE_PUNCT_MS:-20}"    # clause-boundary breath
 
 # Where per-scene verification snapshots go. VERIFY ONLY — never rendered into
 # an asset. Rendering the tmux pane into a still is how a prototype shipped
@@ -353,7 +353,17 @@ drv_submit() {
   # gets the same result from `psql -A`. Neither uses sed, which is where the
   # old record.sh had its latent BSD/GNU divergence.
   if [ -n "${DRV_TERMINATOR:-}" ]; then
-    parts[${#parts[@]}]="   $DRV_TERMINATOR"
+    if [ "$DRV_TERMINATOR" = ":color" ] && [ "${#parts[@]}" -gt 0 ]; then
+      local tail_ix=$(( ${#parts[@]} - 1 ))
+      local cand="${parts[$tail_ix]} :color"
+      if [ "$(( ${#cand} + 6 ))" -le "$cols" ]; then
+        parts[$tail_ix]="$cand"
+      else
+        parts[${#parts[@]}]="   :color"
+      fi
+    else
+      parts[${#parts[@]}]="   $DRV_TERMINATOR"
+    fi
   fi
   last_ix=$(( ${#parts[@]} - 1 ))
 
@@ -394,6 +404,15 @@ drv_shot() {
 # drv_hold <sec> — the ONLY surviving sleep. A dramatic beat, never a sync.
 # ---------------------------------------------------------------------------
 drv_hold() { sleep "$1"; }
+
+# ---------------------------------------------------------------------------
+# drv_clear — clear the visible pane cleanly between scenes so previous tables
+# never sit half-truncated at the top of the next scene.
+# ---------------------------------------------------------------------------
+drv_clear() {
+  drv_tmux send-keys -t "$DRV_SESSION_ID" C-l
+  sleep 0.25
+}
 
 # ---------------------------------------------------------------------------
 # drv_run <scene_name> [sql] [markers] [hold]

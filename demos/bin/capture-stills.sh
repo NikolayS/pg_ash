@@ -363,12 +363,19 @@ while IFS=$'\t' read -r name hold reel title markers sql caption <&3; do
   vfy_markers   "$raw" "$name" "$markers"
 
   # ---- format ------------------------------------------------------------
-  # The prompt line shows the TEMPLATED sql ($SINCE), never the expanded ISO
-  # literal: expanded timestamps are 25 columns of noise that push the
-  # interesting part of the call off the right edge and date the image.
+  # The prompt line shows valid psql variables (:'since'), never expanded ISO
+  # literals (25 columns of timestamp noise) or shell-style $SINCE placeholders.
+  prompt_sql=$sql
+  prompt_sql=${prompt_sql//\$STORM_SINCE/:\'storm_since\'}
+  prompt_sql=${prompt_sql//\$STORM_UNTIL/:\'storm_until\'}
+  prompt_sql=${prompt_sql//\$STORM_EVENT/:\'storm_event\'}
+  prompt_sql=${prompt_sql//\$BASE_SINCE/:\'base_since\'}
+  prompt_sql=${prompt_sql//\$BASE_UNTIL/:\'base_until\'}
+  prompt_sql=${prompt_sql//\$SINCE/:\'since\'}
+  prompt_sql=${prompt_sql//\$UNTIL/:\'until\'}
   python3 "$RENDER/ansitable.py" \
       -F "$US" --max-width "$ASH_COLS" --cols "$ASH_COLS" \
-      --theme "$ASH_THEME" --prompt "$sql" \
+      --theme "$ASH_THEME" --prompt "$prompt_sql" \
       -o "$ansi" < "$raw"
 
   # Hard width gate on the rendered screen text, before anything is drawn.

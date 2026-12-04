@@ -60,8 +60,10 @@ Collection settings and history availability remain available as stills; they do
 |---|---|---|
 | `assets/<scene>.svg` | `make stills` | the primary still. Vector, byte-deterministic, crisp at any zoom |
 | `assets/<scene>.png` | `make stills` | `ASH_SCALE`× raster of the same SVG (default 2×) |
-| `assets/ash_demo.gif` | `make demo` | the reel |
+| `assets/ash_demo.gif` | `make demo` | incident investigation reel |
 | `assets/ash_demo.mp4` | `make demo` | same render, with pause, seek, and full-screen player controls |
+| `assets/ash_overview.gif` | `make demo` | multi-horizon triage & LLM JSON report reel |
+| `assets/ash_overview.mp4` | `make demo` | same render, with pause, seek, and full-screen player controls |
 
 The scene list is data, not code: `scenes/scenes.tsv`. Adding a documentation
 image means adding one line to that file.
@@ -123,7 +125,7 @@ that has the extension. It is never on the critical path.
 make -C demos doctor     # what is installed, what is missing, which backends work
 make -C demos seed       # ~22s: a frozen incident window + its shape assertions
 make -C demos stills     # assets/*.svg (+ *.png)
-make -C demos demo       # assets/ash_demo.gif + .mp4
+make -C demos demo       # assets/ash_demo.{gif,mp4} + assets/ash_overview.{gif,mp4}
 make -C demos all        # both, from ONE seed and ONE frozen window
 make -C demos check      # no database at all: renderer regression gate
 make -C demos down       # remove only a database/container this run created
@@ -464,9 +466,7 @@ After changing capture inputs:
 5. Commit the regenerated files together.
 
 Do not update the manifest alone to bypass a freshness failure.
-The initial artifacts come from the visually reviewed `49f481c` tree.
-The recorded input hashes describe this PR's tree, including its added verification scripts.
-Capture/rendering code and committed artifacts remain unchanged from `49f481c`.
+The recorded input hashes bind every tracked capture script, scene file, theme, installer, and committed artifact (all stills plus both reels) to the current tree.
 
 For edits confined to checks, tests, or help text, first verify that producer code and artifacts are unchanged.
 Then record the manifest and run `make check` plus `python3 bin/test-asset-freshness.py -v` from `demos/`.

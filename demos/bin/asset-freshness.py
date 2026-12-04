@@ -17,7 +17,10 @@ def fingerprints():
                    'demos/theme', 'demos/fonts', 'demos/fixtures')
     fixed = ('demos/Makefile', 'devel/sql/ash-install.sql',
              'sql/ash-install.sql', 'devel/scripts/ash_sql_chain.py')
-    artifacts = {'assets/ash_demo.gif', 'assets/ash_demo.mp4'}
+    artifacts = {
+        'assets/ash_demo.gif', 'assets/ash_demo.mp4',
+        'assets/ash_overview.gif', 'assets/ash_overview.mp4',
+    }
     scenes = ROOT / 'demos/scenes/scenes.tsv'
     if scenes.exists():
         for line in scenes.read_text().splitlines():

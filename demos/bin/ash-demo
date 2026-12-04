@@ -9,7 +9,7 @@
 #   ash-demo preflight       execute every scene scripted and gate on width
 #   ash-demo capture         seed + preflight + scripted capture -> out/ansi
 #   ash-demo stills          capture + render -> assets/*.svg (+ *.png)
-#   ash-demo demo            seed + record the reel -> assets/ash_demo.gif/.mp4
+#   ash-demo demo            seed + record reels -> assets/ash_demo + ash_overview (.gif/.mp4)
 #   ash-demo check           no database: fixture re-render + sha256 manifest
 #   ash-demo scenes          print the parsed scene table (debugging)
 #   ash-demo sql <scene>     print one scene's expanded SQL (debugging)
@@ -63,10 +63,18 @@ ASH_HOME=$(cd "$ASH_BIN_DIR/.." && pwd -P)
 # _preflight_width <raw-file> <scene> — echo the rendered display width, exit 5
 # if it does not fit. Leaves the rendered screen next to the raw for debugging.
 _preflight_width() {
-  local raw=$1 scene=$2 rendered="$1.ansi"
+  local raw=$1 scene=$2 rendered="$1.ansi" prompt_sql
+  prompt_sql=$(scenes_template "$scene")
+  prompt_sql=${prompt_sql//\$STORM_SINCE/:\'storm_since\'}
+  prompt_sql=${prompt_sql//\$STORM_UNTIL/:\'storm_until\'}
+  prompt_sql=${prompt_sql//\$STORM_EVENT/:\'storm_event\'}
+  prompt_sql=${prompt_sql//\$BASE_SINCE/:\'base_since\'}
+  prompt_sql=${prompt_sql//\$BASE_UNTIL/:\'base_until\'}
+  prompt_sql=${prompt_sql//\$SINCE/:\'since\'}
+  prompt_sql=${prompt_sql//\$UNTIL/:\'until\'}
   python3 "$ASH_HOME/render/ansitable.py" \
       -F $'\x1f' --max-width "$ASH_COLS" --cols "$ASH_COLS" \
-      --theme "$ASH_THEME" --prompt "$(scenes_template "$scene")" \
+      --theme "$ASH_THEME" --prompt "$prompt_sql" \
       -o "$rendered" <"$raw" \
     || ash_die 6 "preflight[$scene]: render/ansitable.py failed"
   vfy_width "$rendered" "$scene" "$ASH_COLS"
@@ -186,7 +194,8 @@ cmd_stills() {
 cmd_demo() {
   cmd_seed
   cmd_preflight
-  _run_peer bin/record-demo.sh
+  _run_peer bin/record-demo.sh --profile incident
+  _run_peer bin/record-demo.sh --profile overview
 }
 
 cmd_check() {
