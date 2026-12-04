@@ -108,7 +108,10 @@ def build(theme, inner_w, inner_h, title, font_path, scale, metrics="reel"):
 
     # 5. title
     if title:
-        size = theme[metrics]["font_size"] * c["title_size_em"] * s
+        if metrics == "reel":
+            size = theme[metrics]["font_size"] * c["title_size_em"]
+        else:
+            size = theme[metrics]["font_size"] * c["title_size_em"] * s
         font = None
         if font_path:
             try:

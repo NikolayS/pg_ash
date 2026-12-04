@@ -466,9 +466,7 @@ After changing capture inputs:
 5. Commit the regenerated files together.
 
 Do not update the manifest alone to bypass a freshness failure.
-The initial artifacts come from the visually reviewed `49f481c` tree.
-The recorded input hashes describe this PR's tree, including its added verification scripts.
-Capture/rendering code and committed artifacts remain unchanged from `49f481c`.
+The recorded input hashes bind every tracked capture script, scene file, theme, installer, and committed artifact (all stills plus both reels) to the current tree.
 
 For edits confined to checks, tests, or help text, first verify that producer code and artifacts are unchanged.
 Then record the manifest and run `make check` plus `python3 bin/test-asset-freshness.py -v` from `demos/`.

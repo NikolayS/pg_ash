@@ -250,11 +250,11 @@ Here `1m` and `5m` sit near 2 AAS while `1h` shows `peak_aas = 13.00`. Something
 `ash.chart()` draws stacked Average Active Sessions directly in `psql`, using both 24-bit wait-class colors and distinct block characters (`█`, `▓`, `░`, `▒`, `·`) so charts stay readable even in monochrome terminals.
 
 ```sql
-\set since '2026-12-03 11:36:00-08'
-\set until '2026-12-03 12:00:00-08'
+\set since '2026-12-03 19:36:00-08'
+\set until '2026-12-03 20:00:00-08'
 
 select to_char(bucket_start, 'HH24:MI') as bucket, to_char(aas, '90.00') as aas, rtrim(chart) as chart
-from ash.chart(since => :'since', until => :'until', bucket => '2 minutes', n => 5, width => 66, color => true);
+from ash.chart(since => :'since', until => :'until', bucket => '2 minutes', n => 5, width => 66, color => true) :color
 ```
 
 ![ash.chart() stacked AAS timeline with ANSI colors](assets/chart.svg)
@@ -281,11 +281,11 @@ Colors match standard wait classes (green = `CPU*`, red = `Lock`, blue = `IO`, p
 
 ### Drill into waits, queries, and baselines
 
-Once `ash.chart()` locates the spike (`11:44` to `11:49`), narrow the window and drill down in three queries:
+Once `ash.chart()` locates the spike (`19:44` to `19:49`), narrow the window and drill down in three queries:
 
 ```sql
-\set storm_since '2026-12-03 11:44:00-08'
-\set storm_until '2026-12-03 11:49:00-08'
+\set storm_since '2026-12-03 19:44:00-08'
+\set storm_until '2026-12-03 19:49:00-08'
 
 -- 1. Rank wait events during the spike
 select key, avg_aas, peak_aas, p99_aas, pct
@@ -308,8 +308,8 @@ from ash.top(
 
 ```sql
 -- 3. Compare the spike against the preceding calm baseline
-\set base_since '2026-12-03 11:36:00-08'
-\set base_until '2026-12-03 11:44:00-08'
+\set base_since '2026-12-03 19:36:00-08'
+\set base_until '2026-12-03 19:44:00-08'
 
 select key, avg_aas_1, avg_aas_2, avg_delta, pct_2
 from ash.compare(
@@ -338,8 +338,8 @@ Inspect individual decoded samples or dump an incident window to CSV through `as
 select sample_time, database_name, active_backends, wait_event, query_id, left(query_text, 60) as query_text
 from ash.samples(since => :'storm_since', until => :'storm_until', n => 20);
 
--- export a full incident window from psql
-\copy (select * from ash.samples(since => :'storm_since', until => :'storm_until', n => 1000000)) to '/tmp/incident.csv' csv header
+-- export a full incident window from psql (literal timestamps; \copy does not expand :'var')
+\copy (select * from ash.samples(since => '2026-12-03 19:44:00-08', until => '2026-12-03 19:49:00-08', n => 1000000)) to '/tmp/incident.csv' csv header
 ```
 
 Use `\copy` in `psql` rather than server-side `COPY ... TO` on managed services where the Postgres server cannot write to local `/tmp`.
@@ -370,19 +370,19 @@ from ash.periods();
 ```text
  period |  source   | buckets_with_data | avg_aas | peak_aas | p99_aas
 --------+-----------+-------------------+---------+----------+---------
- 1m     | raw       |                 1 |    1.83 |     1.83 |    1.83
- 5m     | raw       |                 5 |    1.87 |     1.92 |    1.92
+ 1m     | raw       |                 1 |    1.92 |     1.92 |    1.92
+ 5m     | raw       |                 5 |    1.92 |     2.00 |    2.00
  1h     | rollup_1h |                28 |    1.89 |    13.00 |   13.00
 ```
 
-*"Load is back to ~1.8 AAS now, but `1h` hit a 13.00 peak. Let's inspect the timeline to isolate the exact spike window."*
+*"Load is back to ~1.9 AAS now, but `1h` hit a 13.00 peak. Let's inspect the timeline to isolate the exact spike window."*
 
 ```sql
 select bucket_start, aas, detail
 from ash.chart(since => now() - interval '30 minutes', bucket => '2 minutes', color => false);
 ```
 
-*"The spike ran from 11:44 to 11:49 (13.00 AAS peak vs 1.79–1.96 calm 2-minute baseline), dominated by `Lock:transactionid` and `Lock:tuple`."*
+*"The spike ran from 19:44 to 19:49 (13.00 AAS peak vs 1.75–2.00 calm 2-minute baseline), dominated by `Lock:transactionid` and `Lock:tuple`."*
 
 **Step 2: Rank wait events inside the spike window**
 
@@ -394,13 +394,13 @@ from ash.top('wait_event', since => :'storm_since', until => :'storm_until', ord
 ```text
         key         | avg_aas | peak_aas | p99_aas |  pct
 --------------------+---------+----------+---------+-------
- Lock:transactionid |    7.93 |     8.75 |    8.74 | 61.10
- Lock:tuple         |    3.07 |     4.42 |    4.37 | 23.62
- CPU*               |    0.98 |     1.17 |    1.17 |  7.57
- IO:DataFileRead    |    0.38 |     0.58 |    0.58 |  2.95
+ Lock:transactionid |    7.37 |     9.00 |    8.94 | 56.89
+ Lock:tuple         |    3.53 |     4.58 |    4.57 | 27.28
+ CPU*               |    1.08 |     1.42 |    1.41 |  8.37
+ IO:DataFileRead    |    0.27 |     0.58 |    0.58 |  2.06
 ```
 
-*"85% of active session time went to row-level lock waits (`Lock:transactionid` 61.10% + `Lock:tuple` 23.62%). Multiple sessions queued on overlapping rows."*
+*"84% of active session time went to row-level lock waits (`Lock:transactionid` 56.89% + `Lock:tuple` 27.28%). Multiple sessions queued on overlapping rows."*
 
 **Step 3: Find which statements experienced the lock waits**
 
@@ -416,7 +416,7 @@ from ash.top(
 ```text
          key          |                      query_text                      | avg_aas |  pct
 ----------------------+------------------------------------------------------+---------+--------
- -6796648778530205384 | UPDATE pgbench_accounts SET abalance = abalance + $1 |    7.93 | 100.00
+ -6796648778530205384 | UPDATE pgbench_accounts SET abalance = abalance + $1 |    7.37 | 100.00
 ```
 
 *"One normalized statement (`UPDATE pgbench_accounts SET abalance = abalance + $1`) accounts for 100% of the `Lock:transactionid` wait time."*
@@ -434,14 +434,14 @@ from ash.compare(
 ```text
         key         | avg_aas_1 | avg_aas_2 | avg_delta | pct_2
 --------------------+-----------+-----------+-----------+-------
- Lock:transactionid |           |      7.93 |      7.93 | 61.10
- Lock:tuple         |           |      3.07 |      3.07 | 23.62
- CPU*               |      1.76 |      0.98 |     -0.78 |  7.57
+ Lock:transactionid |           |      7.37 |      7.37 | 56.89
+ Lock:tuple         |           |      3.53 |      3.53 | 27.28
+ CPU*               |      1.75 |      1.08 |     -0.67 |  8.37
 ```
 
 **Step 5: Agent's conclusion**
 
-> **Observed mechanism:** Severe row-lock contention between 11:44 and 11:49 (`Lock:transactionid` +7.93 AAS, `Lock:tuple` +3.07 AAS) while active CPU work fell from 1.76 to 0.98 AAS. Concurrent `UPDATE pgbench_accounts SET abalance = abalance + $1` transactions waited on each other for the same hot rows.
+> **Observed mechanism:** Severe row-lock contention between 19:44 and 19:49 (`Lock:transactionid` +7.37 AAS, `Lock:tuple` +3.53 AAS) while active CPU work fell from 1.75 to 1.08 AAS. Concurrent `UPDATE pgbench_accounts SET abalance = abalance + $1` transactions waited on each other for the same hot rows.
 >
 > **Next checks & fixes:**
 > 1. Inspect transaction scope around this `UPDATE` and move any network or client work outside the transaction so row locks release immediately.
@@ -460,7 +460,9 @@ select jsonb_pretty(ash.report(since => :'storm_since', until => :'storm_until',
 
 ![ash.report() machine-readable JSON output](assets/report.svg)
 
-`ash.report()` summarizes `aas_avg`, `aas_p99`, `aas_p999`, `aas_worst1m`, per-class top events (`cpu`, `io`, `ipc`, `lock`, `lwlock`, and Postgres 19 `buffer`), raw-backed `top_queryids_*`, and exact `coverage` bounds. `pg_ash` makes zero outbound LLM calls, and `ash.report()` emits only query IDs rather than SQL text; review query text from `ash.top()` or `ash.samples()` before sharing it outside your environment.
+*Preview trims `vcpus`, `p999`, and `worst1m` keys for display height; the SQL call above returns the complete document.*
+
+`ash.report()` summarizes `aas_avg`, `aas_p99`, `aas_p999`, and `aas_worst1m` across all six classes (`cpu`, `io`, `ipc`, `lock`, `lwlock`, and Postgres 19 `buffer`), per-class `top_events_*` and raw-backed `top_queryids_*` for the five non-CPU classes (`io`, `ipc`, `lock`, `lwlock`, and `buffer`), and exact `coverage` bounds. `pg_ash` makes zero outbound LLM calls, and `ash.report()` emits only query IDs rather than SQL text; review query text from `ash.top()` or `ash.samples()` before sharing it outside your environment.
 
 ### Copy-paste agent prompt, blind trial, and lock lab
 

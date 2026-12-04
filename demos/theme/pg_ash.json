@@ -33,7 +33,7 @@
     "mesh rather than as a chart. At 1.25 the cell is 18.4px, the glyph covers it,",
     "and the seams close. Anything above ~1.257 brings them back."
   ],
-  "reel":  { "font_size": 14.0, "line_height": 1.25 },
+  "reel":  { "font_size": 22.0, "line_height": 1.25 },
 
   "chrome": {
     "margin": 24,

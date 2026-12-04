@@ -248,6 +248,7 @@ t = json.load(open(os.environ['ASH_THEME']))['reel']
 # innocent parenthesis.
 print("REEL_FONT_SIZE=%d" % int(round(float(t['font_size']))))
 print("REEL_LINE_HEIGHT=%s" % t['line_height'])
+print("REEL_CHROME_SCALE=%.3f" % (float(t['font_size']) / 14.0))
 PY
 )" || ash_die 6 "could not read reel metrics from $ASH_THEME"
 
@@ -327,28 +328,24 @@ if [ -f "$ASH_DEMO_DIR/lib/scenes.sh" ]; then
     ash_warn "lib/scenes.sh does not parse — skipping its validation pass"
   fi
 fi
-[ -f "$ASH_SCENES" ] || ash_die 1 "scene file missing: $ASH_SCENES"
+SCENE_SRC="$ASH_SCENES"
+if [ "$PROFILE" = "overview" ]; then
+  SCENE_SRC="$ASH_DEMO_DIR/scenes/overview.tsv"
+fi
+[ -f "$SCENE_SRC" ] || ash_die 1 "scene file missing: $SCENE_SRC"
 
 # Belt and braces on the removed-v1.x-reader rule. Cheap, and it is the check
 # that would have caught the landing page still advertising a reader 2.0 deleted.
 # The banned names are assembled here rather than written out, because "no
 # occurrence anywhere under demos/" includes this file's own source.
 BANNED_RE="top_$(printf 'waits')|query_$(printf 'waits')|top_by_$(printf 'type')|timeline_$(printf 'chart')"
-grep -Ev '^[[:space:]]*#' "$ASH_SCENES" > "$ASH_OUT/_scenes.nocomment"
+grep -Ev '^[[:space:]]*#' "$SCENE_SRC" > "$ASH_OUT/_scenes.nocomment"
 if [ "$(grep -Ec "$BANNED_RE" "$ASH_OUT/_scenes.nocomment" || true)" -gt 0 ]; then
-  ash_die 1 "$ASH_SCENES references a reader removed in 2.0"
+  ash_die 1 "$SCENE_SRC references a reader removed in 2.0"
 fi
 
 REEL_TSV="$ASH_OUT/${OUT_STEM}_reel.tsv"
-if [ "$PROFILE" = "overview" ]; then
-  cat > "$REEL_TSV" <<'OVERVIEW_EOF'
-periods	4.5	ash.periods() — multi-horizon triage	1m,1h,raw	select period, source, buckets_with_data, avg_aas, peak_aas, p99_aas from ash.periods($UNTIL);
-chart_zoom	5.5	ash.chart() — 1-minute spike zoom	Lock:transactionid,Lock:tuple,█,▓	select to_char(bucket_start, 'HH24:MI') as bucket, to_char(aas, '90.00') as aas, rtrim(chart) as chart from ash.chart(since => $STORM_SINCE, until => $STORM_UNTIL, bucket => '1 minute', n => 5, width => 66, color => true);
-summary_key	5.0	ash.summary() — one-call incident verdict	peak_aas,Lock:transactionid,pgbench_accounts	select metric, left(value, 76) as value from ash.summary(since => $STORM_SINCE, until => $STORM_UNTIL) where metric in ('avg_aas','peak_aas','p99_aas','top_wait_1','top_wait_2','top_query_1','top_query_2');
-report_compact	6.0	ash.report() — machine JSON for LLMs	aas_p99,lock_events,lock_queries,rollup_1m	select jsonb_pretty(jsonb_build_object('source', r->'coverage'->'source', 'aas_p99', (r->'aas_p99') - array['buffer','lwlock','ipc'], 'lock_events', r->'top_events_p99'->'lock', 'lock_queries', r->'top_queryids_p99'->'lock')) as report from ash.report(since => $STORM_SINCE, until => $STORM_UNTIL, n => 2) r;
-OVERVIEW_EOF
-else
-ASH_SCENES="$ASH_SCENES" python3 - > "$REEL_TSV" <<'PY' || ash_die 1 "scenes.tsv is malformed"
+ASH_SCENES="$SCENE_SRC" python3 - > "$REEL_TSV" <<'PY' || ash_die 1 "$SCENE_SRC is malformed"
 import os, sys
 rows = []
 for lineno, raw in enumerate(open(os.environ['ASH_SCENES'], encoding='utf-8'), 1):
@@ -379,7 +376,6 @@ for order_i, name, hold_f, title, markers, sql in reel:
     seen.add(order_i)
     sys.stdout.write('\t'.join([name, repr(hold_f), title, markers, sql]) + '\n')
 PY
-fi
 REEL_COUNT="$(grep -c . "$REEL_TSV" || true)"
 ash_log "reel ($PROFILE): $REEL_COUNT scenes"
 
@@ -456,6 +452,7 @@ else
 ash_step "preflight: executing $REEL_COUNT scenes scripted"
 mkdir -p "$ASH_OUT/preflight"
 MAX_SCENE_ROWS=0
+MAX_NEEDED_ROWS=0
 while IFS=$'\t' read -r name hold title markers sql; do
   [ -n "$name" ] || continue
   pf="$ASH_OUT/preflight/$name.raw"
@@ -470,34 +467,32 @@ while IFS=$'\t' read -r name hold title markers sql; do
   fi
   vfy_scene "$pf" "$name" "$markers" "$ASH_COLS"
 
-  # ROW budget. The still path can be any height; the reel cannot — a scene
-  # taller than the pane scrolls its own header off the top, and the header is
-  # usually where the marker lives. (ash.chart's legend names the wait events;
-  # lose it and the flagship frame is a bar chart with no key.) Reserve six
-  # lines for the narration \echo, its prompt, the typed statement and its
-  # continuation, and the trailing prompt.
   rows_used="$(grep -c '' "$pf" || true)"
-  rows_budget=$(( ASH_ROWS - 6 ))
-  if [ "${rows_used:-0}" -gt "$rows_budget" ]; then
-    ash_die 5 "preflight: scene '$name' is $rows_used lines, over the reel budget of $rows_budget (ASH_ROWS=$ASH_ROWS); coarsen the bucket or lower n"
+  sql_disp="$(expand_sql psqlvar "$sql")"
+  term_disp="$(scene_terminator "$sql")"
+  # drv_submit wraps SQL on word boundaries (~ASH_COLS - 18 cols per line).
+  sql_wrap=$(( ASH_COLS - 18 ))
+  [ "$sql_wrap" -lt 40 ] && sql_wrap=40
+  sql_chars=$(( ${#sql_disp} + ${#term_disp} + 7 ))
+  sql_lines=$(( (sql_chars + sql_wrap - 1) / sql_wrap ))
+  [ "$sql_lines" -lt 1 ] && sql_lines=1
+  # Unaligned (:color) omits table borders and (N rows) footer; aligned adds borders + footer + blank.
+  extra_chrome=3
+  [ -z "$term_disp" ] && extra_chrome=6
+  needed_rows=$(( rows_used + sql_lines + extra_chrome ))
+  if [ "$needed_rows" -gt "$ASH_ROWS" ]; then
+    ash_die 5 "preflight: scene '$name' needs $needed_rows rows (${rows_used} out + ${sql_lines} sql + ${extra_chrome} chrome), over ASH_ROWS=$ASH_ROWS"
   fi
   [ "${rows_used:-0}" -gt "$MAX_SCENE_ROWS" ] && MAX_SCENE_ROWS="$rows_used"
-  ash_log "preflight ok: $name  (${rows_used} lines)"
+  [ "$needed_rows" -gt "$MAX_NEEDED_ROWS" ] && MAX_NEEDED_ROWS="$needed_rows"
+  ash_log "preflight ok: $name  (${rows_used} lines, ${needed_rows} total rows)"
 done < "$REEL_TSV"
 
-# Size the pane to the CONTENT, not to a fixed 30 rows.
-#
-# Every unused row is dead pixels in every frame of the GIF, and the GIF budget
-# is 700 KB. At 30 rows the reel came out at 822 KB with a third of the frame
-# empty; sized to the tallest scene it lands comfortably under budget with no
-# loss of information. ASH_ROWS remains the CEILING, never the target.
-#
-# The +6 is the per-scene chrome: narration \echo, its prompt, the typed
-# statement, one continuation line, the \g line, and the trailing prompt.
-REEL_ROWS=$(( MAX_SCENE_ROWS + 10 ))
-[ "$REEL_ROWS" -lt 20 ] && REEL_ROWS=20
+# Size the pane tightly to the tallest scene (zero clipping, minimal dead space).
+REEL_ROWS=$(( MAX_NEEDED_ROWS + 1 ))
+[ "$REEL_ROWS" -lt 18 ] && REEL_ROWS=18
 [ "$REEL_ROWS" -gt "$ASH_ROWS" ] && REEL_ROWS="$ASH_ROWS"
-ash_log "pane: ${ASH_COLS}x${REEL_ROWS} (tallest scene ${MAX_SCENE_ROWS} lines, ceiling ASH_ROWS=$ASH_ROWS)"
+ash_log "pane: ${ASH_COLS}x${REEL_ROWS} (tallest scene ${MAX_SCENE_ROWS} lines / ${MAX_NEEDED_ROWS} total, ceiling ASH_ROWS=$ASH_ROWS)"
 
 # ===========================================================================
 # 7. Record
@@ -582,7 +577,7 @@ rm -f "$DRV_SHOT_DIR"/*.ansi 2>/dev/null || true
 ash_step "recording (${ASH_COLS}x${REEL_ROWS}, asciinema $ASCIINEMA_MAJOR)"
 T_REC0="$(ash_now_ms)"
 drv_start "$SESSION_PREFIX" "$ASH_COLS" "$REEL_ROWS" \
-  "asciinema rec --overwrite --idle-time-limit 3 $REC_GEO \
+  "asciinema rec --overwrite --idle-time-limit 8 $REC_GEO \
      --command '$LAUNCH 2> $STDERR_LOG' '$CAST'"
 
 # Wait for the FIRST prompt rather than sleeping. Until psql has printed
@@ -614,7 +609,7 @@ while IFS=$'\t' read -r name hold title markers sql; do
   [ -n "$name" ] || continue
   drv_clear
   eval "narr=\${NARRATION_$name:-}"
-  [ -n "$narr" ] && drv_note "$narr" 0.6
+  [ -n "$narr" ] && drv_note "$narr" 0.3
   body="$(expand_sql psqlvar "$sql")"
   term="$(scene_terminator "$sql")"
   # When a \g or :color terminator is used the statement must NOT also carry a `;`,
@@ -627,6 +622,10 @@ while IFS=$'\t' read -r name hold title markers sql; do
   DRV_HOLD="$hold" \
   DRV_TERMINATOR="$term" \
     drv_run "$name"
+  # Anti-clipping check: verify the scene's narration comment did not scroll off.
+  if [ -n "$narr" ] && ! grep -Fq -- "$narr" "$DRV_SHOT_DIR/$name.ansi"; then
+    ash_die 5 "scene '$name' scrolled its narration line off the top of the ${ASH_COLS}x${REEL_ROWS} pane"
+  fi
 done < "$REEL_TSV"
 
 # --- closing lines ----------------------------------------------------------
@@ -709,7 +708,7 @@ agg -q \
   --line-height "$REEL_LINE_HEIGHT" \
   --theme "$AGG_THEME" \
   --fps-cap "${ASH_AGG_FPS:-12}" \
-  --idle-time-limit "${ASH_AGG_IDLE:-3.0}" \
+  --idle-time-limit "${ASH_AGG_IDLE:-8.0}" \
   --last-frame-duration 3 \
   "$CAST" "$TERM_GIF" || ash_die 6 "agg failed"
 
@@ -731,7 +730,7 @@ if [ -f "$ASH_DEMO_DIR/render/chrome.py" ]; then
   # is never recomputed here — the plate and the composite cannot disagree.
   if CHROME_GEOM="$(python3 "$ASH_DEMO_DIR/render/chrome.py" \
        --theme "$ASH_THEME" --inner "${TERM_W}x${TERM_H}" \
-       --metrics reel --title "$CHROME_TITLE" \
+       --metrics reel --scale "${REEL_CHROME_SCALE:-1.0}" --title "$CHROME_TITLE" \
        --font "$ASH_FONT_DIR/JetBrainsMono-Regular.ttf" -o "$PLATE" 2>/dev/null)"; then
     chrome_ok=1
     # shellcheck disable=SC2086
