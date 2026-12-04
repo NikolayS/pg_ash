@@ -10300,7 +10300,10 @@ begin
   from pg_temp._ash_install_reader_roles as reader_role
   join pg_catalog.pg_roles as role_row
     on role_row.rolname = reader_role.rolname
-  where exists (
+  where not pg_catalog.has_schema_privilege(
+          reader_role.rolname, 'ash', 'USAGE'
+        )
+     or exists (
     select 1
     from pg_catalog.pg_class as rel
     join pg_catalog.pg_namespace as nsp on rel.relnamespace = nsp.oid
