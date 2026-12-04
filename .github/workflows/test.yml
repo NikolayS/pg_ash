@@ -959,6 +959,15 @@ jobs:
         run: |
           python3 devel/tests/standalone_installer.py
 
+      - name: "Test QA gate regressions (#326)"
+        env:
+          PGHOST: localhost
+          PGUSER: postgres
+          PGPASSWORD: postgres
+          PGDATABASE: postgres
+        run: |
+          python3 devel/tests/qa_gate_regressions.py
+
       - name: Test schema and infrastructure
         env:
           PGPASSWORD: postgres
