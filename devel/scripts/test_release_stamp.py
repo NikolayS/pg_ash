@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 import ash_sql_chain
+import build_standalone_installer
 
 
 CHECKER = Path(__file__).with_name("check_release_stamp.py")
@@ -36,14 +37,28 @@ class ReleaseStampTest(unittest.TestCase):
             command.extend(["--payload", str(payload)])
         return subprocess.run(command, capture_output=True, text=True, check=False)
 
-    def stamped_payload(self, directory: str, version: str) -> Path:
+    def stamped_payload(
+        self,
+        directory: str,
+        version: str,
+        *,
+        with_standalone: bool | None = None,
+    ) -> Path:
         payload = Path(directory) / "ash-install.sql"
-        payload.write_text(
+        payload.write_bytes(
             self.payload_path.read_text().replace(
                 self.payload_version,
                 version,
-            )
+            ).encode("utf-8")
         )
+        if with_standalone is None:
+            with_standalone = build_standalone_installer.requires_standalone(version)
+        if with_standalone:
+            build_standalone_installer.verify_pair(
+                payload,
+                payload.with_name("ash-install-standalone.sql"),
+                check_only=False,
+            )
         return payload
 
     def test_mismatched_tag_rejects_payload(self) -> None:
