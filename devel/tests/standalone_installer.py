@@ -103,8 +103,8 @@ def load_libpq() -> ctypes.CDLL:
     raise RuntimeError(f"could not load libpq for plain-SQL PQexec test: {last_err}")
 
 
-def pqexec_plain_sql(dbname: str, sql: str) -> tuple[bool, str]:
-    """Send the entire SQL string via libpq PQexec (zero psql preprocessing)."""
+def pqexec_sequence(dbname: str, statements: list[str]) -> list[tuple[bool, str]]:
+    """Run a sequence of plain-SQL PQexec calls on one libpq connection."""
     lib = load_libpq()
     env = psql_env()
     parts = [f"dbname='{dbname}'"]
@@ -123,24 +123,34 @@ def pqexec_plain_sql(dbname: str, sql: str) -> tuple[bool, str]:
     conn = lib.PQconnectdb(conninfo)
     if not conn:
         raise RuntimeError("PQconnectdb returned NULL")
+    results: list[tuple[bool, str]] = []
     try:
         if lib.PQstatus(conn) != CONNECTION_OK:
             err = (lib.PQerrorMessage(conn) or b"").decode("utf-8", "replace")
             raise RuntimeError(f"PQconnectdb failed for {dbname}: {err}")
-        res = lib.PQexec(conn, sql.encode("utf-8"))
-        if not res:
-            err = (lib.PQerrorMessage(conn) or b"").decode("utf-8", "replace")
-            return False, err
-        try:
-            status = lib.PQresultStatus(res)
-            if status in (PGRES_COMMAND_OK, PGRES_TUPLES_OK, PGRES_EMPTY_QUERY):
-                return True, ""
-            raw_err = lib.PQresultErrorMessage(res) or lib.PQerrorMessage(conn) or b""
-            return False, f"status={status}: {raw_err.decode('utf-8', 'replace')}"
-        finally:
-            lib.PQclear(res)
+        for sql in statements:
+            res = lib.PQexec(conn, sql.encode("utf-8"))
+            if not res:
+                err = (lib.PQerrorMessage(conn) or b"").decode("utf-8", "replace")
+                results.append((False, err))
+                continue
+            try:
+                status = lib.PQresultStatus(res)
+                if status in (PGRES_COMMAND_OK, PGRES_TUPLES_OK, PGRES_EMPTY_QUERY):
+                    results.append((True, ""))
+                else:
+                    raw_err = lib.PQresultErrorMessage(res) or lib.PQerrorMessage(conn) or b""
+                    results.append((False, f"status={status}: {raw_err.decode('utf-8', 'replace')}"))
+            finally:
+                lib.PQclear(res)
     finally:
         lib.PQfinish(conn)
+    return results
+
+
+def pqexec_plain_sql(dbname: str, sql: str) -> tuple[bool, str]:
+    """Send the entire SQL string via libpq PQexec (zero psql preprocessing)."""
+    return pqexec_sequence(dbname, [sql])[0]
 
 
 CATALOG_SNAPSHOT_SQL = r"""
@@ -447,6 +457,48 @@ end $$;
 """,
         )
         print("PASS atomic rollback on plain-SQL PQexec error")
+
+        # 7. Open-transaction guard: reject caller-owned BEGIN without committing outer work
+        run_psql(
+            db_fail,
+            sql="drop schema if exists ash cascade; create table outer_probe (id int);",
+            as_single_command=True,
+        )
+        seq = pqexec_sequence(
+            db_fail,
+            [
+                "begin;",
+                "insert into outer_probe values (1);",
+                standalone_sql,
+                "rollback;",
+            ],
+        )
+        assert seq[0][0] and seq[1][0], f"open-tx setup failed: {seq[:2]}"
+        assert not seq[2][0], "standalone installer unexpectedly succeeded inside an open transaction"
+        assert "must run outside an open transaction" in seq[2][1], (
+            f"unexpected open-tx error: {seq[2][1]}"
+        )
+        probe_count = run_psql(
+            db_fail,
+            sql="select count(*) from outer_probe;",
+            tuples_only=True,
+        ).stdout.strip()
+        assert probe_count == "0", (
+            f"caller outer transaction was committed unexpectedly (outer_probe rows={probe_count})"
+        )
+        # Also verify empty BEGIN (no prior writes / no assigned xid) is rejected.
+        seq_empty = pqexec_sequence(
+            db_fail,
+            [
+                "begin;",
+                standalone_sql,
+                "rollback;",
+            ],
+        )
+        assert not seq_empty[1][0] and "must run outside an open transaction" in seq_empty[1][1], (
+            f"empty-BEGIN open-tx check failed: {seq_empty[1]}"
+        )
+        print("PASS open-transaction guard rejects caller BEGIN without committing outer work")
     finally:
         for db in dbs:
             run_psql(

@@ -67,6 +67,20 @@ class StandaloneInstallerUnitTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected exactly 1 psql footer wrapper block"):
             bsi.generate_standalone_text(dup_footer)
 
+        no_tx_comment = source.replace(bsi.SOURCE_TX_COMMENT_BLOCK, "", 1)
+        with self.assertRaisesRegex(ValueError, "expected exactly 1 transaction-behavior header comment block"):
+            bsi.generate_standalone_text(no_tx_comment)
+
+    def test_generated_header_replaces_psql_only_claims(self) -> None:
+        standalone = bsi.read_exact_utf8(bsi.DEVEL_STANDALONE)
+        header = standalone[:2500]
+        self.assertNotIn("\\i sql/ash-install.sql", header)
+        self.assertNotIn("cached in a psql variable", header)
+        self.assertIn("disable_ddl_transaction!", header)
+        self.assertIn("SQLSTATE 25001", header)
+        self.assertIn("--released", bsi._regen_hint(bsi.RELEASED_STANDALONE))
+        self.assertNotIn("--released", bsi._regen_hint(bsi.DEVEL_STANDALONE))
+
     def test_stray_psql_metacommands_and_variables_rejected(self) -> None:
         source = bsi.read_exact_utf8(bsi.DEVEL_SOURCE)
         cases = (
@@ -74,7 +88,8 @@ class StandaloneInstallerUnitTest(unittest.TestCase):
             ("select :my_psql_var;\n", "unexpected psql variable reference"),
             ("select :'quoted_var';\n", "unexpected psql variable reference"),
             ('select :"quoted_ident";\n', "unexpected psql variable reference"),
-            ("select :?defined_var;\n", "unexpected psql variable reference"),
+            ("select :{?defined_var};\n", "unexpected psql variable reference"),
+            ("select (array[1,2,3])[1:'2'], :bad_var; -- don't\n", "unexpected psql variable reference"),
             ("select E'\\\\'; \\set x 1\n", "unexpected backslash / psql meta-command"),
         )
         for snippet, expected_err in cases:
@@ -89,6 +104,7 @@ class StandaloneInstallerUnitTest(unittest.TestCase):
             "-- line comment \\gset :var :'v' :\"i\"\n"
             "begin;\n"
             "select E'\\x1b[38;2;80;250;123m', 'literal \\\\ :not_a_var', 1::int, 1::\"text\";\n"
+            "select (array[1,2,3])[1:'2'];\n"
             "select foo$bar$baz from t;\n"
             "do $fn$\n"
             "declare v int := 1;\n"

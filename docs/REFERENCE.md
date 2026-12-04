@@ -695,6 +695,27 @@ Postgres.
   pg_ash's advisory locks. See
   [SECURITY.md](../SECURITY.md#advisory-lock-squat-dos).
 
+## Installing through a database driver (no `psql`)
+
+Applications that embed pg_ash and run SQL through a database driver (ActiveRecord, `psycopg`, `pgx`, JDBC) can use the generated plain-SQL standalone installer instead of `ash-install.sql`.
+
+- **Path:** `sql/ash-install-standalone.sql` starting in `v2.0-rc4` / `v2.0` (on `main` before the release stamp, use `devel/sql/ash-install-standalone.sql`).
+- **Zero `psql` meta-commands:** contains no `\set`, `\gset`, `\if`, `\else`, `\endif`, or `\unset` lines and produces the exact same catalog objects as `ash-install.sql`.
+- **Autocommit required:** the script owns its own `BEGIN` / `COMMIT` and fails closed with `SQLSTATE 25001` if a caller transaction is already open. In Rails migrations, set `disable_ddl_transaction!`; in `psycopg`, use `autocommit=True`.
+- **Execution protocol:** send the entire file as one multi-statement simple-protocol query (`PQexec` / `connection.execute`), or split statements with a dollar-quote-aware SQL parser.
+- **Not for `psql` migrations:** `sql/migrations/ash-1.5-to-2.0.sql` includes `ash-install.sql` via `\ir`. For `psql` installs and upgrades, keep using `sql/ash-install.sql`. If you run the standalone file via `psql`, pass `-X -v ON_ERROR_STOP=1 -v ON_ERROR_ROLLBACK=off`.
+
+Example (Python `psycopg` 3):
+
+```python
+from pathlib import Path
+import psycopg
+
+sql = Path("sql/ash-install-standalone.sql").read_text(encoding="utf-8")
+with psycopg.connect(conninfo, autocommit=True) as conn:
+    conn.execute(sql)
+```
+
 <a id="upgrade-to-20-rc-1"></a>
 <a id="upgrade-to-20-rc-2"></a>
 ## Upgrade to 2.0 rc 3
