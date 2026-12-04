@@ -285,6 +285,9 @@ as $$
   select '2026-01-01 00:00:00+00'::timestamptz
 $$;
 
+comment on function ash.epoch() is
+  'Returns the fixed UTC epoch (2026-01-01 00:00:00+00) used by ash.sample.sample_ts and rollup timestamps. Never change this on an existing installation.';
+
 -- Configuration singleton table
 create table if not exists ash.config (
   singleton                  bool primary key default true check (singleton),
@@ -662,6 +665,9 @@ as $$
   select current_slot from ash.config where singleton
 $$;
 
+comment on function ash.current_slot() is
+  'Returns the active raw partition slot index from ash.config (0 to num_partitions - 1).';
+
 /*
  * Validate the packed ash.sample.data representation.
  *
@@ -921,6 +927,9 @@ as $$
          )::int4
 $$;
 
+comment on function ash.ts_from_timestamptz(timestamptz) is
+  'Converts a timestamptz into integer seconds since ash.epoch(), clamped to [0, 2147483647] so sample_ts arithmetic cannot overflow.';
+
 -- Convert int4 epoch offset to timestamptz
 create or replace function ash.ts_to_timestamptz(ts int4)
 returns timestamptz
@@ -931,6 +940,9 @@ set search_path = pg_catalog, ash
 as $$
   select ash.epoch() + ts * interval '1 second'
 $$;
+
+comment on function ash.ts_to_timestamptz(int4) is
+  'Converts an integer second offset since ash.epoch() (as stored in ash.sample.sample_ts and rollups) back into a timestamptz.';
 
 comment on table ash.sample is
 $$Packed wait-event samples. One row per (sample_ts, datid). Do not join directly — use ash.samples(since, until) for decoded rows, or ash.decode_sample(data, slot) if you need a single sample's contents.$$;
@@ -2493,6 +2505,7 @@ declare
   v_debug_logging boolean := false;
   v_pg_cron_available boolean;
   v_cron_database text;
+  v_cron_db_restricted boolean := false;
   v_stored_command text;
   v_canonical_command text;
   v_unscheduled boolean;
@@ -2712,9 +2725,19 @@ begin
     raise notice
       'pg_cron is not available in this database. To sample, execute '
       'CALL ash.run_take_sample() from an external scheduler:';
-    v_cron_database :=
-      nullif(current_setting('cron.database_name', true), '');
-    if v_cron_database is null then
+    begin
+      v_cron_database :=
+        nullif(current_setting('cron.database_name', true), '');
+    exception when insufficient_privilege then
+      v_cron_database := null;
+      v_cron_db_restricted := true;
+    end;
+    if v_cron_db_restricted then
+      raise notice
+        '  hint: cannot inspect cron.database_name without pg_read_all_settings; '
+        'if pg_cron is configured for another database, install pg_ash there '
+        'or use the external scheduler below.';
+    elsif v_cron_database is null then
       raise notice
         '  hint: current_setting(''cron.database_name'', true) is not set; '
         'configure pg_cron for this database or use the external scheduler below';
@@ -3300,15 +3323,15 @@ begin
 
   /*
    * Warn about pg_cron run history overhead.
-   * At 1s sampling, cron.job_run_details grows ~12 MiB/day unbounded.
-   * pg_cron has no built-in purge — only cron.log_run = off (disables
-   * entirely).
+   * At 1s sampling, cron.job_run_details adds ~95 MiB/day of WAL and grows
+   * unbounded. pg_cron has no built-in purge — only cron.log_run = off
+   * (disables entirely).
    */
   begin
     if current_setting('cron.log_run', true)::bool then
       raise notice
         'hint: pg_cron logs every sample to cron.job_run_details '
-        '(~12 MiB/day).';
+        '(~95 MiB/day of WAL at 1s).';
       raise notice
         'to disable: alter system set cron.log_run = off; '
         'then restart Postgres (cron.log_run is restart-only).';
@@ -4468,6 +4491,9 @@ declare
   v_count int;
   v_min_backend_seconds smallint;
   v_has_later_data bool;
+  v_gap_count int := 0;
+  v_first_gap_ts int4;
+  v_last_gap_ts int4;
   v_sampler_lock_acquired bool := false;
 begin
   if ash._in_recovery() then
@@ -4684,10 +4710,11 @@ begin
       ) into v_has_later_data;
 
       if v_has_later_data then
-        raise warning
-          'ash.rollup_minute: gap at minute % — no samples but later data '
-          'exists (data may have rotated before rollup)',
-          ash.ts_to_timestamptz(v_minute_start);
+        if v_gap_count = 0 then
+          v_first_gap_ts := v_minute_start;
+        end if;
+        v_last_gap_ts := v_minute_start;
+        v_gap_count := v_gap_count + 1;
       end if;
     end if;
 
@@ -4702,6 +4729,20 @@ begin
     v_minute_start := v_minute_end;
     v_batch_remaining := v_batch_remaining - 1;
   end loop;
+
+  if v_gap_count = 1 then
+    raise warning
+      'ash.rollup_minute: gap at minute % — no samples but later data '
+      'exists (data may have rotated before rollup)',
+      ash.ts_to_timestamptz(v_first_gap_ts);
+  elsif v_gap_count > 1 then
+    raise warning
+      'ash.rollup_minute: % gap minutes between % and % — no samples but '
+      'later data exists (data may have rotated before rollup)',
+      v_gap_count,
+      ash.ts_to_timestamptz(v_first_gap_ts),
+      ash.ts_to_timestamptz(v_last_gap_ts);
+  end if;
 
   return v_total;
 end;
@@ -10258,7 +10299,29 @@ begin
   into v_reader_roles
   from pg_temp._ash_install_reader_roles as reader_role
   join pg_catalog.pg_roles as role_row
-    on role_row.rolname = reader_role.rolname;
+    on role_row.rolname = reader_role.rolname
+  where exists (
+    select 1
+    from pg_catalog.pg_class as rel
+    join pg_catalog.pg_namespace as nsp on rel.relnamespace = nsp.oid
+    where nsp.nspname = 'ash'
+      and (
+        rel.relname in (
+          'sample', 'query_map_all', 'config', 'wait_event_map',
+          'rollup_1m', 'rollup_1h'
+        )
+        or (
+          rel.relkind in ('r', 'p')
+          and (
+            rel.relname ~ '^query_map_[0-9]+$'
+            or rel.relname ~ '^sample_[0-9]+$'
+          )
+        )
+      )
+      and not pg_catalog.has_table_privilege(
+        reader_role.rolname, rel.oid, 'SELECT'
+      )
+  );
 
   if v_reader_roles is not null then
     raise warning
