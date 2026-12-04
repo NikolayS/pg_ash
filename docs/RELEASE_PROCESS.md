@@ -177,9 +177,12 @@ promote the development SQL into released core SQL:
 6. Recreate `devel/sql/ash-install.sql` as a byte-identical copy of the
    `sql/ash-install.sql` promoted in step 1, in this same PR. Verify with
    `git diff HEAD:sql/ash-install.sql HEAD:devel/sql/ash-install.sql`
-   (empty output). The next cycle then begins with the baseline already
-   present, so no feature PR carries an ~8000-line copy alongside its own
-   change.
+   (empty output). Then run
+   `python3 devel/scripts/build_standalone_installer.py --released` so both
+   `sql/ash-install-standalone.sql` and `devel/sql/ash-install-standalone.sql`
+   are regenerated from the final stamped installers (issue #323). The next
+   cycle then begins with the baseline already present, so no feature PR
+   carries an ~8000-line copy alongside its own change.
    This baseline works after prerelease and final stamps. After a final stamp,
    `ash_sql_chain.py` requires byte identity before it appends the baseline.
    Full, re-apply, and pinned upgrade paths include it once.

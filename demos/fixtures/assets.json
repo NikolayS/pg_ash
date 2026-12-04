@@ -75,7 +75,7 @@
     "demos/scenes/scenes.tsv": "e63ee7a1bfa49ec8e85c513d1fb8b8e775951f7858cf81fe1c5c97f36a622d61",
     "demos/theme/pg_ash.json": "c517a26c919917ede2c186933fd0394661acec047c659e5358b089930a4a2a0a",
     "devel/scripts/ash_sql_chain.py": "aa887809f858910d9ae0c9bf75d7a0085885587c13ada702978cae5c0a5ba73a",
-    "devel/sql/ash-install.sql": "d857d8b38ecf7dee6903e6bcd5faae71afc3f1125bfc57794a3750de5f8b82c7",
+    "devel/sql/ash-install.sql": "1aa2134d7b99970636d64e42e7db9a507475353aaa5ce680f29d0d7e8125aac4",
     "sql/ash-install.sql": "d857d8b38ecf7dee6903e6bcd5faae71afc3f1125bfc57794a3750de5f8b82c7"
   }
 }

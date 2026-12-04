@@ -32,6 +32,8 @@ jobs:
           python3 devel/scripts/test_release_stamp.py -v
           python3 devel/scripts/test_staged_migration.py -v
           python3 devel/scripts/test_promoted_upgrade_cli.py -v
+          python3 devel/scripts/test_standalone_installer.py -v
+          python3 devel/scripts/build_standalone_installer.py --check
 
       # Lives here, not in `test`, on purpose: this suite parses test.yml, and
       # a job inside that workflow's matrix cannot be trusted to report on the
@@ -948,6 +950,23 @@ jobs:
               'ON_ERROR_ROLLBACK allowed a partial installer commit';
           end $$;
           EOF
+
+      - name: "#323: standalone plain-SQL installer"
+        env:
+          PGHOST: localhost
+          PGUSER: postgres
+          PGPASSWORD: postgres
+        run: |
+          python3 devel/tests/standalone_installer.py
+
+      - name: "Test QA gate regressions (#326)"
+        env:
+          PGHOST: localhost
+          PGUSER: postgres
+          PGPASSWORD: postgres
+          PGDATABASE: postgres
+        run: |
+          python3 devel/tests/qa_gate_regressions.py
 
       - name: Test schema and infrastructure
         env:

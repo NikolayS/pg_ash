@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 
 import ash_sql_chain
+import build_standalone_installer
 
 
 RELEASE_TAG_RE = re.compile(
@@ -38,8 +39,17 @@ def check_release_stamp(tag: str, payload: Path) -> str:
             "vX.Y-{alpha,beta,rc}N"
         )
 
+    standalone = payload.with_name("ash-install-standalone.sql")
+    standalone_note = ""
+    if payload.name == "ash-install.sql" and (
+        standalone.exists()
+        or build_standalone_installer.requires_standalone(expected_version)
+    ):
+        build_standalone_installer.verify_pair(payload, standalone, check_only=True)
+        standalone_note = f" and {standalone.name}"
+
     return (
-        f"release stamp OK: {tag} matches {payload.as_posix()} "
+        f"release stamp OK: {tag} matches {payload.as_posix()}{standalone_note} "
         f"(ash.config.version={payload_version})"
     )
 
