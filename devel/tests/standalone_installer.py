@@ -89,6 +89,17 @@ def load_libpq() -> ctypes.CDLL:
             lib.PQerrorMessage.restype = ctypes.c_char_p
             lib.PQexec.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
             lib.PQexec.restype = ctypes.c_void_p
+            lib.PQexecParams.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+            ]
+            lib.PQexecParams.restype = ctypes.c_void_p
             lib.PQresultStatus.argtypes = [ctypes.c_void_p]
             lib.PQresultStatus.restype = ctypes.c_int
             lib.PQresultErrorMessage.argtypes = [ctypes.c_void_p]
@@ -486,19 +497,33 @@ end $$;
         assert probe_count == "0", (
             f"caller outer transaction was committed unexpectedly (outer_probe rows={probe_count})"
         )
-        # Also verify empty BEGIN (no prior writes / no assigned xid) is rejected.
-        seq_empty = pqexec_sequence(
-            db_fail,
-            [
-                "begin;",
-                standalone_sql,
-                "rollback;",
-            ],
-        )
-        assert not seq_empty[1][0] and "must run outside an open transaction" in seq_empty[1][1], (
-            f"empty-BEGIN open-tx check failed: {seq_empty[1]}"
-        )
-        print("PASS open-transaction guard rejects caller BEGIN without committing outer work")
+        # 8. Extended Query Protocol (PQexecParams) autocommit must NOT false-positive on preflight guard
+        guard_stmt = bsi.STANDALONE_HEADER_SQL.split("begin;\n", 1)[0].strip()
+        lib = load_libpq()
+        env = psql_env()
+        parts = [f"dbname='{db_fail}'"]
+        for env_key, conn_key in (("PGHOST", "host"), ("PGPORT", "port"), ("PGUSER", "user"), ("PGPASSWORD", "password")):
+            val = env.get(env_key)
+            if val:
+                escaped = val.replace("\\", "\\\\").replace("'", "\\'")
+                parts.append(f"{conn_key}='{escaped}'")
+        conn = lib.PQconnectdb(" ".join(parts).encode("utf-8"))
+        assert conn and lib.PQstatus(conn) == CONNECTION_OK
+        try:
+            for _ in range(10):
+                res = lib.PQexecParams(conn, guard_stmt.encode("utf-8"), 0, None, None, None, None, 0)
+                assert res, "PQexecParams returned NULL"
+                try:
+                    st = lib.PQresultStatus(res)
+                    err = (lib.PQresultErrorMessage(res) or b"").decode("utf-8", "replace")
+                    assert st in (PGRES_COMMAND_OK, PGRES_TUPLES_OK), (
+                        f"Extended Query Protocol autocommit false positive: status={st} {err}"
+                    )
+                finally:
+                    lib.PQclear(res)
+        finally:
+            lib.PQfinish(conn)
+        print("PASS open-transaction guard (blocks caller write tx; zero false positive in Extended Query Protocol)")
     finally:
         for db in dbs:
             run_psql(

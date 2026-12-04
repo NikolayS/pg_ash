@@ -67,9 +67,21 @@ class StandaloneInstallerUnitTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected exactly 1 psql footer wrapper block"):
             bsi.generate_standalone_text(dup_footer)
 
+        no_fresh_comment = source.replace(bsi.SOURCE_FRESH_INSTALL_LINE, "", 1)
+        with self.assertRaisesRegex(ValueError, "expected exactly 1 fresh-install comment line"):
+            bsi.generate_standalone_text(no_fresh_comment)
+
         no_tx_comment = source.replace(bsi.SOURCE_TX_COMMENT_BLOCK, "", 1)
         with self.assertRaisesRegex(ValueError, "expected exactly 1 transaction-behavior header comment block"):
             bsi.generate_standalone_text(no_tx_comment)
+
+        dup_tx_comment = source.replace(
+            bsi.SOURCE_TX_COMMENT_BLOCK,
+            bsi.SOURCE_TX_COMMENT_BLOCK + bsi.SOURCE_TX_COMMENT_BLOCK,
+            1,
+        )
+        with self.assertRaisesRegex(ValueError, "expected exactly 1 transaction-behavior header comment block"):
+            bsi.generate_standalone_text(dup_tx_comment)
 
     def test_generated_header_replaces_psql_only_claims(self) -> None:
         standalone = bsi.read_exact_utf8(bsi.DEVEL_STANDALONE)

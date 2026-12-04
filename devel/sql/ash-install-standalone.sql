@@ -21,8 +21,11 @@
  * (no psql meta-commands) and wraps the full installation in explicit
  * BEGIN / COMMIT. Execute it in autocommit mode outside any caller-owned
  * transaction (for example, disable_ddl_transaction! in ActiveRecord or
- * autocommit=True in psycopg). A preflight guard before BEGIN fails closed
- * with SQLSTATE 25001 if a transaction is already open.
+ * autocommit=True in psycopg). A preflight guard before BEGIN checks
+ * pg_current_xact_id_if_assigned() and raises SQLSTATE 25001 if a caller
+ * transaction with prior writes is already open (an empty read-only BEGIN
+ * has no assigned xid and cannot be distinguished portably across simple
+ * and extended query protocols, so always configure autocommit).
  *
  * Send the file as one multi-statement simple-protocol query (PQexec) or
  * split statements with a dollar-quote-aware SQL parser. This standalone
@@ -33,8 +36,7 @@
 
 do $$
 begin
-  if pg_catalog.transaction_timestamp() < pg_catalog.statement_timestamp()
-     or pg_catalog.pg_current_xact_id_if_assigned() is not null then
+  if pg_catalog.pg_current_xact_id_if_assigned() is not null then
     raise exception using
       errcode = '25001',
       message = 'pg_ash standalone installer must run outside an open transaction',

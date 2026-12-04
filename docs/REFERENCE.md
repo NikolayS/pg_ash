@@ -701,8 +701,8 @@ Applications that embed pg_ash and run SQL through a database driver (ActiveReco
 
 - **Path:** `sql/ash-install-standalone.sql` starting in `v2.0-rc4` / `v2.0` (on `main` before the release stamp, use `devel/sql/ash-install-standalone.sql`).
 - **Zero `psql` meta-commands:** contains no `\set`, `\gset`, `\if`, `\else`, `\endif`, or `\unset` lines and produces the exact same catalog objects as `ash-install.sql`.
-- **Autocommit required:** the script owns its own `BEGIN` / `COMMIT` and fails closed with `SQLSTATE 25001` if a caller transaction is already open. In Rails migrations, set `disable_ddl_transaction!`; in `psycopg`, use `autocommit=True`.
-- **Execution protocol:** send the entire file as one multi-statement simple-protocol query (`PQexec` / `connection.execute`), or split statements with a dollar-quote-aware SQL parser.
+- **Autocommit required:** the script owns its own `BEGIN` / `COMMIT`. Configure autocommit outside any caller transaction (`disable_ddl_transaction!` in Rails migrations; `autocommit=True` in `psycopg`). A preflight guard checks `pg_current_xact_id_if_assigned()` and raises `SQLSTATE 25001` if a caller transaction with prior writes is open (an empty read-only `BEGIN` without an assigned xid cannot be distinguished portably across simple and extended query protocols, so always configure autocommit).
+- **Execution protocol:** send the entire file as one multi-statement simple-protocol query (`PQexec` / `connection.execute`), or split statements with a dollar-quote-aware SQL parser (compatible with both simple and extended query protocols).
 - **Not for `psql` migrations:** `sql/migrations/ash-1.5-to-2.0.sql` includes `ash-install.sql` via `\ir`. For `psql` installs and upgrades, keep using `sql/ash-install.sql`. If you run the standalone file via `psql`, pass `-X -v ON_ERROR_STOP=1 -v ON_ERROR_ROLLBACK=off`.
 
 Example (Python `psycopg` 3):
