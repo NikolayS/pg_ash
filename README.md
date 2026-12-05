@@ -38,10 +38,10 @@ If you control the host and need 10ms sub-second profiling, an in-process C samp
 
 ## Quick start
 
-This branch holds `2.0-rc3` (check out `v1.5` if you want the last 1.x release). Clone the release tag and install into the database that will store history:
+This branch holds `2.0-rc4` (check out `v1.5` if you want the last 1.x release). Clone the release tag and install into the database that will store history:
 
 ```bash
-git clone --branch v2.0-rc3 https://github.com/NikolayS/pg_ash.git
+git clone --branch v2.0-rc4 https://github.com/NikolayS/pg_ash.git
 cd pg_ash
 ```
 
@@ -68,7 +68,7 @@ select ash.stop();
 select ash.uninstall('yes');
 ```
 
-From the shell, you can also install with `psql -X -v ON_ERROR_STOP=1 -d mydb -f sql/ash-install.sql`.
+From the shell, you can also install with `psql -X -v ON_ERROR_STOP=1 -d mydb -f sql/ash-install.sql`. Apps embedding `pg_ash` through a database driver without `psql` can execute the plain-SQL standalone installer [`sql/ash-install-standalone.sql`](sql/ash-install-standalone.sql) in autocommit mode (see [Installing through a database driver](docs/REFERENCE.md#installing-through-a-database-driver-no-psql)).
 
 `ash.start()` enables sampling in `ash.config` and registers `pg_cron` jobs when `pg_cron` is present, so if you do not run `pg_cron`, wire an [external scheduler](#scheduling-without-pg_cron) before expecting history. Want to try `pg_ash` in two minutes on a disposable Docker container with a pre-built lock incident? Run the [before/after lock lab](examples/README.md#beforeafter-lock-lab).
 
@@ -108,11 +108,12 @@ Key privilege rules in 2.0:
 <a id="upgrade-to-20-rc-1"></a>
 <a id="upgrade-to-20-rc-2"></a>
 <a id="upgrade-to-20-rc-3"></a>
+<a id="upgrade-to-20-rc-4"></a>
 <a id="rc-upgrade-safety"></a>
 
 ### Upgrade
 
-2.0 replaces the 1.x reader surface with the unified AAS API, and upgrade scripts are cumulative, so apply any missing `1.x` migrations in order before running `sql/migrations/ash-1.5-to-2.0.sql`. From `1.5` or any earlier `2.0` prerelease (`2.0-alpha1` through `2.0-rc2`), run only `ash-1.5-to-2.0.sql`, which is also safe to reapply to `2.0-rc3`.
+2.0 replaces the 1.x reader surface with the unified AAS API, and upgrade scripts are cumulative, so apply any missing `1.x` migrations in order before running `sql/migrations/ash-1.5-to-2.0.sql`. From `1.5` or any earlier `2.0` prerelease (`2.0-alpha1` through `2.0-rc3`), run only `ash-1.5-to-2.0.sql`, which is also safe to reapply to `2.0-rc4`.
 
 ```sql
 \i sql/migrations/ash-1.0-to-1.1.sql
@@ -123,7 +124,7 @@ Key privilege rules in 2.0:
 \i sql/migrations/ash-1.5-to-2.0.sql
 
 select * from ash.status() where metric = 'version';
--- version | 2.0-rc3
+-- version | 2.0-rc4
 ```
 
 Test upgrades on a disposable copy first and keep a verified backup. SQL downgrades are unsupported, and you should never use `ash.uninstall()` as a rollback because it deletes collected history.
@@ -139,7 +140,7 @@ Test upgrades on a disposable copy first and keep a verified backup. SQL downgra
 | `event_queries(e)` | `ash.top('query_id', wait_event => e)` |
 | `samples_by_database` | `ash.top('database')` |
 
-Full migration notes and dependent-view guidance live in [docs/REFERENCE.md](docs/REFERENCE.md#upgrade-to-20-rc-3) and [blueprints/AAS_EXAMPLES.md](blueprints/AAS_EXAMPLES.md).
+Full migration notes and dependent-view guidance live in [docs/REFERENCE.md](docs/REFERENCE.md#upgrade-to-20-rc-4) and [blueprints/AAS_EXAMPLES.md](blueprints/AAS_EXAMPLES.md).
 
 ## Function reference
 
@@ -250,8 +251,8 @@ Here `1m` and `5m` sit near 2 AAS while `1h` shows `peak_aas = 13.00`. Something
 `ash.chart()` draws stacked Average Active Sessions directly in `psql`, using both 24-bit wait-class colors and distinct block characters (`█`, `▓`, `░`, `▒`, `·`) so charts stay readable even in monochrome terminals.
 
 ```sql
-\set since '2026-12-03 19:36:00-08'
-\set until '2026-12-03 20:00:00-08'
+\set since '2026-12-04 19:36:00-08'
+\set until '2026-12-04 20:00:00-08'
 
 select to_char(bucket_start, 'HH24:MI') as bucket, to_char(aas, '90.00') as aas, rtrim(chart) as chart
 from ash.chart(since => :'since', until => :'until', bucket => '2 minutes', n => 5, width => 66, color => true) :color
@@ -284,8 +285,8 @@ Colors match standard wait classes (green = `CPU*`, red = `Lock`, blue = `IO`, p
 Once `ash.chart()` locates the spike (`19:44` to `19:49`), narrow the window and drill down in three queries:
 
 ```sql
-\set storm_since '2026-12-03 19:44:00-08'
-\set storm_until '2026-12-03 19:49:00-08'
+\set storm_since '2026-12-04 19:44:00-08'
+\set storm_until '2026-12-04 19:49:00-08'
 
 -- 1. Rank wait events during the spike
 select key, avg_aas, peak_aas, p99_aas, pct
@@ -308,8 +309,8 @@ from ash.top(
 
 ```sql
 -- 3. Compare the spike against the preceding calm baseline
-\set base_since '2026-12-03 19:36:00-08'
-\set base_until '2026-12-03 19:44:00-08'
+\set base_since '2026-12-04 19:36:00-08'
+\set base_until '2026-12-04 19:44:00-08'
 
 select key, avg_aas_1, avg_aas_2, avg_delta, pct_2
 from ash.compare(
@@ -339,7 +340,7 @@ select sample_time, database_name, active_backends, wait_event, query_id, left(q
 from ash.samples(since => :'storm_since', until => :'storm_until', n => 20);
 
 -- export a full incident window from psql (literal timestamps; \copy does not expand :'var')
-\copy (select * from ash.samples(since => '2026-12-03 19:44:00-08', until => '2026-12-03 19:49:00-08', n => 1000000)) to '/tmp/incident.csv' csv header
+\copy (select * from ash.samples(since => '2026-12-04 19:44:00-08', until => '2026-12-04 19:49:00-08', n => 1000000)) to '/tmp/incident.csv' csv header
 ```
 
 Use `\copy` in `psql` rather than server-side `COPY ... TO` on managed services where the Postgres server cannot write to local `/tmp`.
@@ -371,7 +372,7 @@ from ash.periods();
  period |  source   | buckets_with_data | avg_aas | peak_aas | p99_aas
 --------+-----------+-------------------+---------+----------+---------
  1m     | raw       |                 1 |    1.92 |     1.92 |    1.92
- 5m     | raw       |                 5 |    1.92 |     2.00 |    2.00
+ 5m     | raw       |                 5 |    1.88 |     1.92 |    1.92
  1h     | rollup_1h |                28 |    1.89 |    13.00 |   13.00
 ```
 
@@ -382,7 +383,7 @@ select bucket_start, aas, detail
 from ash.chart(since => now() - interval '30 minutes', bucket => '2 minutes', color => false);
 ```
 
-*"The spike ran from 19:44 to 19:49 (13.00 AAS peak vs 1.75–2.00 calm 2-minute baseline), dominated by `Lock:transactionid` and `Lock:tuple`."*
+*"The spike ran from 19:44 to 19:49 (13.00 AAS peak vs 1.75–1.92 calm 2-minute baseline), dominated by `Lock:transactionid` and `Lock:tuple`."*
 
 **Step 2: Rank wait events inside the spike window**
 
@@ -394,13 +395,13 @@ from ash.top('wait_event', since => :'storm_since', until => :'storm_until', ord
 ```text
         key         | avg_aas | peak_aas | p99_aas |  pct
 --------------------+---------+----------+---------+-------
- Lock:transactionid |    7.37 |     9.00 |    8.94 | 56.89
- Lock:tuple         |    3.53 |     4.58 |    4.57 | 27.28
- CPU*               |    1.08 |     1.42 |    1.41 |  8.37
- IO:DataFileRead    |    0.27 |     0.58 |    0.58 |  2.06
+ Lock:transactionid |    8.10 |     9.17 |    9.15 | 62.39
+ Lock:tuple         |    2.90 |     5.50 |    5.39 | 22.34
+ CPU*               |    1.05 |     1.17 |    1.16 |  8.09
+ IO:DataFileRead    |    0.28 |     0.58 |    0.57 |  2.18
 ```
 
-*"84% of active session time went to row-level lock waits (`Lock:transactionid` 56.89% + `Lock:tuple` 27.28%). Multiple sessions queued on overlapping rows."*
+*"85% of active session time went to row-level lock waits (`Lock:transactionid` 62.39% + `Lock:tuple` 22.34%). Multiple sessions queued on overlapping rows."*
 
 **Step 3: Find which statements experienced the lock waits**
 
@@ -416,7 +417,7 @@ from ash.top(
 ```text
          key          |                      query_text                      | avg_aas |  pct
 ----------------------+------------------------------------------------------+---------+--------
- -6796648778530205384 | UPDATE pgbench_accounts SET abalance = abalance + $1 |    7.37 | 100.00
+ -6796648778530205384 | UPDATE pgbench_accounts SET abalance = abalance + $1 |    8.10 | 100.00
 ```
 
 *"One normalized statement (`UPDATE pgbench_accounts SET abalance = abalance + $1`) accounts for 100% of the `Lock:transactionid` wait time."*
@@ -434,14 +435,14 @@ from ash.compare(
 ```text
         key         | avg_aas_1 | avg_aas_2 | avg_delta | pct_2
 --------------------+-----------+-----------+-----------+-------
- Lock:transactionid |           |      7.37 |      7.37 | 56.89
- Lock:tuple         |           |      3.53 |      3.53 | 27.28
- CPU*               |      1.75 |      1.08 |     -0.67 |  8.37
+ Lock:transactionid |           |      8.10 |      8.10 | 62.39
+ Lock:tuple         |           |      2.90 |      2.90 | 22.34
+ CPU*               |      1.76 |      1.05 |     -0.71 |  8.09
 ```
 
 **Step 5: Agent's conclusion**
 
-> **Observed mechanism:** Severe row-lock contention between 19:44 and 19:49 (`Lock:transactionid` +7.37 AAS, `Lock:tuple` +3.53 AAS) while active CPU work fell from 1.75 to 1.08 AAS. Concurrent `UPDATE pgbench_accounts SET abalance = abalance + $1` transactions waited on each other for the same hot rows.
+> **Observed mechanism:** Severe row-lock contention between 19:44 and 19:49 (`Lock:transactionid` +8.10 AAS, `Lock:tuple` +2.90 AAS) while active CPU work fell from 1.76 to 1.05 AAS. Concurrent `UPDATE pgbench_accounts SET abalance = abalance + $1` transactions waited on each other for the same hot rows.
 >
 > **Next checks & fixes:**
 > 1. Inspect transaction scope around this `UPDATE` and move any network or client work outside the transaction so row locks release immediately.

@@ -1,17 +1,21 @@
-# pg_ash 2.0 rc 3 release notes
+# pg_ash 2.0 rc 4 release notes
 
-This release candidate stamps the tested 2.0 installer as `2.0-rc3`. Fresh
-installs use `\i sql/ash-install.sql`; upgrades from 1.5 or any earlier 2.0
-prerelease (`2.0-alpha1` through `2.0-rc2`) use `\i sql/migrations/ash-1.5-to-2.0.sql`
-after applying any missing 1.x migrations. The same migration is safe to reapply
-to `2.0-rc3`. Root-level `sql/ash-X.Y-to-A.B.sql` wrappers remain for
-compatibility.
+This release candidate stamps the tested 2.0 installer as `2.0-rc4` and publishes
+the plain-SQL standalone installer (`sql/ash-install-standalone.sql`) alongside
+`sql/ash-install.sql`. Fresh `psql` installs use `\i sql/ash-install.sql`; apps
+installing through a database driver without `psql` execute
+`sql/ash-install-standalone.sql` in autocommit mode. Upgrades from 1.5 or any
+earlier 2.0 prerelease (`2.0-alpha1` through `2.0-rc3`) use
+`\i sql/migrations/ash-1.5-to-2.0.sql` after applying any missing 1.x
+migrations. The same migration is safe to reapply to `2.0-rc4`. Root-level
+`sql/ash-X.Y-to-A.B.sql` wrappers remain for compatibility.
 
 The 2.0 line introduces a breaking reader API and removes parameter-name
 prefixes. It also adds cadence safeguards, optional unlogged raw partitions,
 primary-only replica guards, `CALL`-able maintenance procedures, full PostgreSQL
-14–19 GA support, and explicit lifecycle ownership behavior as described below.
-The 1.x reader surface has been replaced by the AAS-oriented 2.0 API:
+14–19 GA support, a plain-SQL driver installer, and explicit lifecycle ownership
+behavior as described below. The 1.x reader surface has been replaced by the
+AAS-oriented 2.0 API:
 
 | 1.x | 2.0 |
 |---|---|
@@ -24,7 +28,58 @@ The 1.x reader surface has been replaced by the AAS-oriented 2.0 API:
 | `event_queries(e)` | `top('query_id', wait_event => e)` |
 | `samples_by_database` | `top('database')` |
 
-## Changes since 2.0 rc 2
+## Changes since 2.0 rc 3
+
+### Plain-SQL standalone installer for database drivers
+
+- **Published `sql/ash-install-standalone.sql` (zero `psql` meta-commands).**
+  Applications embedding `pg_ash` through ActiveRecord, `psycopg`, `pgx`, or
+  JDBC can send `sql/ash-install-standalone.sql` directly as plain SQL without
+  stripping `\set`, `\gset`, `\if`, `\else`, `\endif`, or `\unset` lines. The
+  deterministic generator (`devel/scripts/build_standalone_installer.py`)
+  verifies zero stray backslash meta-commands or `psql` variable interpolations
+  and produces catalog-identical objects to `sql/ash-install.sql` across
+  PostgreSQL 14–19 (verified via raw `libpq` `PQexec` and `PQexecParams`).
+- **Open-write-transaction guard (`SQLSTATE 25001`).** Before `BEGIN`, the
+  standalone installer checks `pg_current_xact_id_if_assigned() is not null` and
+  raises `SQLSTATE 25001` if a caller transaction with prior writes is already
+  open, while avoiding Extended Query Protocol false positives in autocommit
+  mode. See `docs/REFERENCE.md#installing-through-a-database-driver-no-psql`.
+  (issue #323; [PR #325](https://github.com/NikolayS/pg_ash/pull/325))
+
+### QA gate fixes (issue #326)
+
+- **Non-superuser `ash.start()` when `pg_cron` is preloaded cluster-wide.**
+  `ash.start()` now wraps `current_setting('cron.database_name', true)` in an
+  `EXCEPTION WHEN insufficient_privilege` handler so a non-superuser schema
+  owner holding only `pg_read_all_stats` (without `pg_read_all_settings`) no
+  longer crashes when `pg_cron` is preloaded in `shared_preload_libraries` for
+  another database.
+- **Coalesced `ash.rollup_minute()` gap warnings.** Multi-minute gaps now emit a
+  single summarized `WARNING` per call instead of one warning per missing minute
+  (single-minute gaps keep the exact existing warning wording).
+- **Clean stock re-apply warnings.** Installer re-apply now emits the
+  reader-bundle restoration `WARNING` only for preserved reader roles whose
+  table `SELECT` or schema `USAGE` privileges were actually narrowed, keeping
+  stock `pg_monitor` re-applies quiet while preserving narrowed-role disclosure.
+- **Complete public function catalog docs & accurate WAL hint.** Added
+  `COMMENT ON FUNCTION` (`obj_description`) for `ash.epoch()`,
+  `ash.current_slot()`, `ash.ts_from_timestamptz(timestamptz)`, and
+  `ash.ts_to_timestamptz(int4)` (all 35 public routines now self-document), and
+  updated `ash.start()`'s `cron.log_run` notice to report `~95 MiB/day of WAL at 1s`
+  matching PostgreSQL 18 benchmarks. ([PR #327](https://github.com/NikolayS/pg_ash/pull/327))
+
+### Documentation and Retina demo reels
+
+- **Rebuilt single-page 2.0 manual `README.md` and dual Retina demo reels.**
+  `README.md` now presents the complete 2.0 quickstart, function reference,
+  step-by-step incident walkthrough, LLM agent investigation example, and
+  measured PG 18 overhead/WAL figures. Both `assets/ash_demo.gif` (`1510x811`)
+  and `assets/ash_overview.gif` (`1510x976`) now render at Retina 2x with full
+  4.6–6.7s reading holds, externalized `demos/scenes/overview.tsv`, and a
+  fail-closed anti-clipping gate. ([PR #324](https://github.com/NikolayS/pg_ash/pull/324))
+
+## Changes since 2.0 rc 2 (included in 2.0 rc 3)
 
 All SQL fixes below landed in [PR #319](https://github.com/NikolayS/pg_ash/pull/319).
 
