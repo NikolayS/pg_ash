@@ -26,7 +26,7 @@ When latency spikes at 3 AM and calms down before you open `psql`, `pg_stat_acti
   - **`AAS ≈ vCPUs`:** CPU saturation when dominated by `CPU*`.
   - **`AAS >> vCPUs`:** sessions are queuing, either on the OS CPU run queue when dominated by `CPU*` or on contention (`Lock`, `IO`, `LWLock`, `IdleTx`, or `Client`) when dominated by wait events.
 - **Wait events, `CPU*`, and `IdleTx`:** Each sampled backend records `wait_event_type:wait_event` (such as `Lock:transactionid` or `IO:DataFileRead`). When `wait_event` is `NULL`, active backends are labelled `CPU*` (executing on CPU or inside an uninstrumented code path; see [gaps.wait.events](https://gaps.wait.events)) and idle-in-transaction backends are labelled `IdleTx`.
-- **Three-tier retention:** Raw 1-second samples live in a rotating ring buffer (1–2 days by default), `1m` rollups stay for 30 days, and `1h` rollups stay for 5 years. Aggregate readers (`periods`, `aas`, `timeline`, `top`, `compare`, `summary`) pick the finest tier automatically and report which `source` they used; `ash.samples()` reads raw samples only, and `ash.report()` reads `rollup_1m` (with raw attribution for extreme minutes).
+- **Three-tier retention:** Raw samples live in a rotating ring buffer (1–2 days by default), `1m` rollups stay for 30 days, and `1h` rollups stay for 5 years. Aggregate readers (`periods`, `aas`, `timeline`, `top`, `compare`, `summary`) pick the finest tier automatically and report which tier they used; `ash.chart()` also picks tiers automatically, `ash.samples()` reads raw samples only, and `ash.report()` reads `rollup_1m` (with raw attribution for extreme minutes).
 
 ## Quick start
 
@@ -51,7 +51,7 @@ select ash.start('1 second');
 select * from ash.periods();
 select * from ash.top('wait_event');
 select * from ash.top('query_id');
-select * from ash.chart(since => now() - interval '15 minutes', color => true);
+select * from ash.chart(since => now() - interval '15 minutes');
 
 -- stop sampling, or uninstall completely (drops the ash schema and removes pg_cron jobs)
 select ash.stop();
@@ -60,7 +60,7 @@ select ash.uninstall('yes');
 
 - **Shell install:** `psql -X -v ON_ERROR_STOP=1 -d mydb -f sql/ash-install.sql`
 - **Database drivers (no `psql`):** Apps using ActiveRecord, `psycopg`, `pgx`, or JDBC can run [`sql/ash-install-standalone.sql`](sql/ash-install-standalone.sql) in autocommit mode ([driver install guide](docs/REFERENCE.md#installing-through-a-database-driver-no-psql)).
-- **Privileges:** Run sampling as a superuser or a member of `pg_read_all_stats` so `query_id` stays visible across roles; grant read-only access with `select ash.grant_reader('role');` (`pg_monitor` gets reader access by default). See [Privileges](docs/REFERENCE.md#privileges).
+- **Privileges:** Run sampling as a superuser or a member of `pg_read_all_stats` so session state, wait events, and `query_id` stay visible across roles; grant read-only access with `select ash.grant_reader('role');` (`pg_monitor` gets reader access by default). See [Privileges](docs/REFERENCE.md#privileges).
 - <a id="scheduling"></a>**Scheduling (`pg_cron` or external):** `ash.start()` registers `pg_cron` jobs when installed in `cron.database_name`; without `pg_cron`, call `CALL ash.run_take_sample()` from any external scheduler at the configured interval. See [Scheduling](docs/REFERENCE.md#scheduling).
 - <a id="upgrade-to-20-rc-1"></a><a id="upgrade-to-20-rc-2"></a><a id="upgrade-to-20-rc-3"></a><a id="upgrade-to-20-rc-4"></a><a id="rc-upgrade-safety"></a>**Upgrading from 1.x or earlier 2.0 RCs:** 2.0 replaces the 1.x reader functions with the unified AAS API; see [Upgrade to 2.0 rc 4](docs/REFERENCE.md#upgrade-to-20-rc-4).
 - **Try in 2 minutes on Docker:** Run the self-contained [before/after lock lab](examples/README.md#beforeafter-lock-lab).
@@ -95,7 +95,7 @@ from ash.chart(since => :'since', until => :'until', bucket => '2 minutes', n =>
 \set color '\\g (format=unaligned fieldsep=''  '')'
 ```
 
-Colors follow standard wait classes (green = `CPU*`, red = `Lock`, blue = `IO`, pink = `LWLock`, cyan = `IPC`, yellow = `Client`, orange = `Timeout`, teal = `BufferPin` and Postgres 19 `Buffer`). For `psql 14–15` color macros and palette details, see [docs/COLOR_SCHEME.md](docs/COLOR_SCHEME.md#psql-and-ansi-codes).
+Colors follow standard wait classes (green = `CPU*`, red = `Lock`, blue = `IO`, pink = `LWLock`, cyan = `IPC`, yellow = `Client` and `IdleTx`, orange = `Timeout`, teal = `BufferPin` and Postgres 19 `Buffer`). For portable `psql` color macros and palette details, see [docs/COLOR_SCHEME.md](docs/COLOR_SCHEME.md#psql-and-ansi-codes).
 
 ### 2. Rank waits, map to statements, and diff against baseline
 
@@ -154,7 +154,7 @@ from ash.samples(since => :'storm_since', until => :'storm_until', n => 20);
 
 ## Using pg_ash with LLMs and coding agents
 
-`pg_ash 2.0` is built to work cleanly with AI agents (Claude Code, Codex, Cursor, Antigravity) or offline LLMs. Every function documents its arguments and provenance in `pg_proc`, and `ash.report()` packages a full window into one structured JSON document.
+`pg_ash 2.0` is built to work cleanly with AI agents (Claude Code, Codex, Cursor, Antigravity) or offline LLMs. Every reader function documents its arguments and provenance in `pg_proc`, and `ash.report()` packages a full window into one structured JSON document.
 
 ![pg_ash 2.0 multi-horizon triage and machine JSON report](assets/ash_overview.gif)
 
@@ -177,8 +177,9 @@ ash reader arguments and comments from pg_proc if needed:
     and has_function_privilege(current_user, oid, 'EXECUTE');
 
 Start with ash.status() and ash.periods() or ash.chart(color => false) to locate
-the spike (missing minutes may mean idle time or scheduler gaps; verify via
-ash.status()), then drill down with ash.top(..., order_by => 'peak') and
+the spike (missing minutes cannot distinguish idle time from scheduler gaps;
+check ash.status() for retention bounds and error counters, and verify scheduler
+health independently), then drill down with ash.top(..., order_by => 'peak') and
 ash.compare() against a calm baseline.
 
 Report:
@@ -223,7 +224,7 @@ All 2.0 readers follow consistent named parameters where applicable (`since`, `u
 | `ash.timeline(since, until, [bucket], [filters...])` | Typed AAS time series for dashboards, SQL joins, and alerting |
 | `ash.top(dimension, since, until, [filters...], [n], [bucket], [order_by])` | Rank by `wait_event_type`, `wait_event`, `query_id`, or `database` (`avg`, `peak`, or `p99`) |
 | `ash.compare(since_1, until_1, since_2, until_2, [dimension], [n], [filters...], [bucket])` | Before/after diff across two windows with `avg_delta` and per-window provenance |
-| `ash.samples(since, until, [n], [filters...])` | Decoded raw 1-second samples with `query_text` for deep inspection and CSV export |
+| `ash.samples(since, until, [n], [filters...])` | Decoded raw samples with `query_text` for deep inspection and CSV export |
 | `ash.report(since, until, [vcpus], [n])` | Structured `jsonb` report for LLMs, monitoring, and automation |
 | `ash.chart(since, until, [bucket], [n], [width], [color])` | Stacked ASCII / 24-bit ANSI color AAS chart right in `psql` |
 | `ash.summary(since, until)` | Single-call key/value incident summary (peak AAS, top waits, top queries) |
@@ -244,9 +245,9 @@ Measured on Postgres 18.7 (8 dedicated vCPUs, 30.6 GiB RAM, `pgbench` across 10�
 
 | Metric | Measured impact (`cron.log_run = off`) |
 |---|---|
-| Host CPU overhead | **~0.22%** at 1s (16.4 ms mean / 18.8 ms max at 1s logged, `< 20 ms` across all cells) |
+| Host CPU overhead | **~0.22%** at 1s (16.4 ms mean / 18.8 ms max at 100 active sessions, `< 20 ms` across all cells) |
 | Workload TPS impact | **-1.57%** worst-case at 1s (50-client TPC-B), **-0.70%** at 99.93% CPU saturation (155k TPS read-only) |
-| WAL overhead | **31–76 MiB/day** logged at 1s, **14.9 MiB/day** at 15s cadence, **11.4 MiB/day** at 1s via `ash.set_sample_persistence('unlogged')` (raw ring empties on crash/failover; rollups stay logged) |
+| Steady-state WAL overhead | **31–76 MiB/day** logged at 1s (10–100 sessions), **14.9 MiB/day** at 15s cadence, **11.4 MiB/day** at 1s via `ash.set_sample_persistence('unlogged')` (both at 100 sessions; raw ring empties on crash/failover while rollups stay logged) |
 
 Disable `pg_cron` run history (`alter system set cron.log_run = off;` + restart) on busy servers so `cron.job_run_details` does not add ~95 MiB/day of extra WAL. See [Retention and storage](docs/REFERENCE.md#retention-and-storage).
 
