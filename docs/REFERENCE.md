@@ -7,7 +7,8 @@ Start with an [agent-led incident investigation](../README.md#investigate-an-inc
 - [Admin API](#admin-api) and [scheduling](#scheduling)
 - [Retention](#retention-and-storage) and [privileges](#privileges)
 - [Requirements](#requirements) and [known limits](#known-limits)
-- [Upgrade from an existing installation](#upgrade-to-20-rc-3)
+- [Installing through a database driver (no `psql`)](#installing-through-a-database-driver-no-psql)
+- [Upgrade from an existing installation](#upgrade-to-20-rc-4)
 
 ## Reader API
 
@@ -700,7 +701,7 @@ Postgres.
 
 Applications that embed pg_ash and run SQL through a database driver (ActiveRecord, `psycopg`, `pgx`, JDBC) can use the generated plain-SQL standalone installer instead of `ash-install.sql`.
 
-- **Path:** `sql/ash-install-standalone.sql` starting in `v2.0-rc4` / `v2.0` (on `main` before the release stamp, use `devel/sql/ash-install-standalone.sql`).
+- **Path:** `sql/ash-install-standalone.sql` (published in `v2.0-rc4` and later; byte-identical to `devel/sql/ash-install-standalone.sql` at release stamps).
 - **Zero `psql` meta-commands:** contains no `\set`, `\gset`, `\if`, `\else`, `\endif`, or `\unset` lines and produces the exact same catalog objects as `ash-install.sql`.
 - **Autocommit required:** the script owns its own `BEGIN` / `COMMIT`. Configure autocommit outside any caller transaction (`disable_ddl_transaction!` in Rails migrations; `autocommit=True` in `psycopg`). A preflight guard checks `pg_current_xact_id_if_assigned()` and raises `SQLSTATE 25001` if a caller transaction with prior writes is open (an empty read-only `BEGIN` without an assigned xid cannot be distinguished portably across simple and extended query protocols, so always configure autocommit).
 - **Execution protocol:** send the entire file as one multi-statement simple-protocol query (`PQexec` / `connection.execute`), or split statements with a dollar-quote-aware SQL parser (compatible with both simple and extended query protocols).
@@ -719,7 +720,8 @@ with psycopg.connect(conninfo, autocommit=True) as conn:
 
 <a id="upgrade-to-20-rc-1"></a>
 <a id="upgrade-to-20-rc-2"></a>
-## Upgrade to 2.0 rc 3
+<a id="upgrade-to-20-rc-3"></a>
+## Upgrade to 2.0 rc 4
 
 Test upgrades on a disposable instance first.
 Keep a verified backup before upgrading.
@@ -730,8 +732,8 @@ The [archived RC1 rehearsal](https://github.com/NikolayS/pg_ash/blob/v2.0-rc1/do
 
 2.0 is a breaking reader-API release. Upgrade scripts are cumulative; run the
 missing scripts in order. From 1.5 or an earlier 2.0 prerelease, including
-`2.0-beta1`, `2.0-rc1`, and `2.0-rc2`, run only `sql/migrations/ash-1.5-to-2.0.sql`.
-The same migration is safe to reapply to `2.0-rc3`.
+`2.0-beta1`, `2.0-rc1`, `2.0-rc2`, and `2.0-rc3`, run only `sql/migrations/ash-1.5-to-2.0.sql`.
+The same migration is safe to reapply to `2.0-rc4`.
 
 ```sql
 \i sql/migrations/ash-1.0-to-1.1.sql
@@ -742,7 +744,7 @@ The same migration is safe to reapply to `2.0-rc3`.
 \i sql/migrations/ash-1.5-to-2.0.sql
 
 select * from ash.status() where metric = 'version';
--- version | 2.0-rc3
+-- version | 2.0-rc4
 ```
 
 The old root-level upgrade paths, such as `sql/ash-1.5-to-2.0.sql`, are kept as
@@ -750,9 +752,9 @@ compatibility wrappers. New docs and scripts should use `sql/migrations/`.
 
 ### Dependent views and functions
 
-The `2.0-rc3` installer preserves unchanged function identities and their
+The `2.0-rc4` installer preserves unchanged function identities and their
 dependent views and SQL functions. Earlier `2.0-beta1` and `2.0-rc1` payloads
-lacked this preservation; use the `2.0-rc3` checkout for the upgrade.
+lacked this preservation; use the `2.0-rc4` checkout for the upgrade.
 
 Some historical signatures must change. Beta1's `ash.aas()`, `ash.top()`, and
 `ash.compare()` gain result columns. RC2 also adds `datid` to the internal
@@ -764,8 +766,8 @@ For a blocked upgrade, save the dependent objects' definitions and grants.
 Drop only those user objects, in dependency order, without `cascade`.
 Run the upgrade again. Adapt the saved definitions to the new result columns.
 Recreate the objects and restore their grants. Test their queries before
-resuming consumers. Unchanged beta1, rc1, and rc2 readers, such as `timeline()`
-and `samples()`, do not need this procedure with the `2.0-rc3` installer.
+resuming consumers. Unchanged beta1, rc1, rc2, and rc3 readers, such as `timeline()`
+and `samples()`, do not need this procedure with the `2.0-rc4` installer.
 
 The old 1.x reader functions are gone in 2.0:
 
