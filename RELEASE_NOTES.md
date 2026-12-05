@@ -13,9 +13,9 @@ migrations. The same migration is safe to reapply to `2.0-rc4`. Root-level
 The 2.0 line introduces a breaking reader API and removes parameter-name
 prefixes. It also adds cadence safeguards, optional unlogged raw partitions,
 primary-only replica guards, `CALL`-able maintenance procedures, full PostgreSQL
-14–19 GA support, a plain-SQL driver installer, and explicit lifecycle ownership
-behavior as described below. The 1.x reader surface has been replaced by the
-AAS-oriented 2.0 API:
+14–19 GA support, a plain-SQL driver installer, and explicit
+lifecycle ownership behavior as described below. The 1.x reader surface has been
+replaced by the AAS-oriented 2.0 API:
 
 | 1.x | 2.0 |
 |---|---|
