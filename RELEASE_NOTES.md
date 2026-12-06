@@ -1,13 +1,12 @@
-# pg_ash 2.0 rc 4 release notes
+# pg_ash 2.0 rc 5 release notes
 
-This release candidate stamps the tested 2.0 installer as `2.0-rc4` and publishes
-the plain-SQL standalone installer (`sql/ash-install-standalone.sql`) alongside
-`sql/ash-install.sql`. Fresh `psql` installs use `\i sql/ash-install.sql`; apps
-installing through a database driver without `psql` execute
-`sql/ash-install-standalone.sql` in autocommit mode. Upgrades from 1.5 or any
-earlier 2.0 prerelease (`2.0-alpha1` through `2.0-rc3`) use
-`\i sql/migrations/ash-1.5-to-2.0.sql` after applying any missing 1.x
-migrations. The same migration is safe to reapply to `2.0-rc4`. Root-level
+This release candidate stamps the tested 2.0 installer as `2.0-rc5` alongside
+the plain-SQL standalone installer (`sql/ash-install-standalone.sql`). Fresh
+`psql` installs use `\i sql/ash-install.sql`; apps installing through a database
+driver without `psql` execute `sql/ash-install-standalone.sql` in autocommit
+mode. Upgrades from 1.5 or any earlier 2.0 prerelease (`2.0-alpha1` through
+`2.0-rc4`) use `\i sql/migrations/ash-1.5-to-2.0.sql` after applying any missing
+1.x migrations. The same migration is safe to reapply to `2.0-rc5`. Root-level
 `sql/ash-X.Y-to-A.B.sql` wrappers remain for compatibility.
 
 The 2.0 line introduces a breaking reader API and removes parameter-name
@@ -28,7 +27,33 @@ replaced by the AAS-oriented 2.0 API:
 | `event_queries(e)` | `top('query_id', wait_event => e)` |
 | `samples_by_database` | `top('database')` |
 
-## Changes since 2.0 rc 3
+## Changes since 2.0 rc 4
+
+### Stable `CPU*`-first `ash.chart()` series ordering
+
+- **`CPU*` pinned first and deterministic wait ordering.** `ash.chart()` now
+  pins `CPU*` to series position 1 (left-anchored baseline) whenever `CPU*` is
+  in the selected legend (`wtop ∪ btop`), orders remaining wait events by window
+  total descending with locale-independent tie-breaking (`ev collate "C"` across
+  `wtop`, `btop`, and `series`), and keeps `Other` last. This prevents bursty
+  wait events from shifting the `CPU*` baseline mid-chart and keeps related wait
+  classes adjacent across buckets. Added regression tests covering `CPU*`-first
+  ordering, no-`CPU*` windows, `collate "C"` tie-breaking, and tiny `CPU*`
+  outside `wtop ∪ btop`, and refreshed the chart still and both Retina demo
+  reels. ([PR #330](https://github.com/NikolayS/pg_ash/pull/330))
+
+### Tighter landing-page `README.md` with ASH/AAS concepts
+
+- **Concept-first README (~60% shorter).** Trimmed `README.md` from 666 to 263
+  lines and added `## What are ASH and AAS?` directly under the hero demo to
+  introduce ASH, AAS (with vCPU intuition distinguishing OS CPU run-queue
+  saturation under `CPU*` from wait contention), `CPU*` / `IdleTx` wait labels,
+  and three-tier retention. Consolidated the duplicate incident walkthrough,
+  aligned the read-only agent prompt with `pg_read_all_stats` visibility and
+  the no-heartbeat contract, and preserved all legacy HTML anchors.
+  ([PR #329](https://github.com/NikolayS/pg_ash/pull/329))
+
+## Changes since 2.0 rc 3 (included in 2.0 rc 4)
 
 ### Plain-SQL standalone installer for database drivers
 
