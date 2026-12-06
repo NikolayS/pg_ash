@@ -8,7 +8,7 @@ Start with an [agent-led incident investigation](../README.md#investigate-an-inc
 - [Retention](#retention-and-storage) and [privileges](#privileges)
 - [Requirements](#requirements) and [known limits](#known-limits)
 - [Installing through a database driver (no `psql`)](#installing-through-a-database-driver-no-psql)
-- [Upgrade from an existing installation](#upgrade-to-20-rc-4)
+- [Upgrade from an existing installation](#upgrade-to-20-rc-5)
 
 ## Reader API
 
@@ -722,7 +722,8 @@ with psycopg.connect(conninfo, autocommit=True) as conn:
 <a id="upgrade-to-20-rc-1"></a>
 <a id="upgrade-to-20-rc-2"></a>
 <a id="upgrade-to-20-rc-3"></a>
-## Upgrade to 2.0 rc 4
+<a id="upgrade-to-20-rc-4"></a>
+## Upgrade to 2.0 rc 5
 
 Test upgrades on a disposable instance first.
 Keep a verified backup before upgrading.
@@ -733,8 +734,8 @@ The [archived RC1 rehearsal](https://github.com/NikolayS/pg_ash/blob/v2.0-rc1/do
 
 2.0 is a breaking reader-API release. Upgrade scripts are cumulative; run the
 missing scripts in order. From 1.5 or an earlier 2.0 prerelease, including
-`2.0-beta1`, `2.0-rc1`, `2.0-rc2`, and `2.0-rc3`, run only `sql/migrations/ash-1.5-to-2.0.sql`.
-The same migration is safe to reapply to `2.0-rc4`.
+`2.0-beta1`, `2.0-rc1`, `2.0-rc2`, `2.0-rc3`, and `2.0-rc4`, run only `sql/migrations/ash-1.5-to-2.0.sql`.
+The same migration is safe to reapply to `2.0-rc5`.
 
 ```sql
 \i sql/migrations/ash-1.0-to-1.1.sql
@@ -745,7 +746,7 @@ The same migration is safe to reapply to `2.0-rc4`.
 \i sql/migrations/ash-1.5-to-2.0.sql
 
 select * from ash.status() where metric = 'version';
--- version | 2.0-rc4
+-- version | 2.0-rc5
 ```
 
 The old root-level upgrade paths, such as `sql/ash-1.5-to-2.0.sql`, are kept as
@@ -753,9 +754,9 @@ compatibility wrappers. New docs and scripts should use `sql/migrations/`.
 
 ### Dependent views and functions
 
-The `2.0-rc4` installer preserves unchanged function identities and their
+The `2.0-rc5` installer preserves unchanged function identities and their
 dependent views and SQL functions. Earlier `2.0-beta1` and `2.0-rc1` payloads
-lacked this preservation; use the `2.0-rc4` checkout for the upgrade.
+lacked this preservation; use the `2.0-rc5` checkout for the upgrade.
 
 Some historical signatures must change. Beta1's `ash.aas()`, `ash.top()`, and
 `ash.compare()` gain result columns. RC2 also adds `datid` to the internal
@@ -767,8 +768,8 @@ For a blocked upgrade, save the dependent objects' definitions and grants.
 Drop only those user objects, in dependency order, without `cascade`.
 Run the upgrade again. Adapt the saved definitions to the new result columns.
 Recreate the objects and restore their grants. Test their queries before
-resuming consumers. Unchanged beta1, rc1, rc2, and rc3 readers, such as `timeline()`
-and `samples()`, do not need this procedure with the `2.0-rc4` installer.
+resuming consumers. Unchanged beta1, rc1, rc2, rc3, and rc4 readers, such as `timeline()`
+and `samples()`, do not need this procedure with the `2.0-rc5` installer.
 
 The old 1.x reader functions are gone in 2.0:
 

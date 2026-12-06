@@ -30,10 +30,10 @@ When latency spikes at 3 AM and calms down before you open `psql`, `pg_stat_acti
 
 ## Quick start
 
-This branch holds `2.0-rc4` (check out `v1.5` for the last 1.x release). Install into the database that will store history (when using `pg_cron`, install in `cron.database_name`; `pg_ash` still observes all cluster databases):
+This branch holds `2.0-rc5` (check out `v1.5` for the last 1.x release). Install into the database that will store history (when using `pg_cron`, install in `cron.database_name`; `pg_ash` still observes all cluster databases):
 
 ```bash
-git clone --branch v2.0-rc4 https://github.com/NikolayS/pg_ash.git
+git clone --branch v2.0-rc5 https://github.com/NikolayS/pg_ash.git
 cd pg_ash
 ```
 
@@ -62,7 +62,7 @@ select ash.uninstall('yes');
 - **Database drivers (no `psql`):** Apps using ActiveRecord, `psycopg`, `pgx`, or JDBC can run [`sql/ash-install-standalone.sql`](sql/ash-install-standalone.sql) in autocommit mode ([driver install guide](docs/REFERENCE.md#installing-through-a-database-driver-no-psql)).
 - **Privileges:** Run sampling as a superuser or a member of `pg_read_all_stats` so session state, wait events, and `query_id` stay visible across roles; grant read-only access with `select ash.grant_reader('role');` (`pg_monitor` gets reader access by default). See [Privileges](docs/REFERENCE.md#privileges).
 - <a id="scheduling"></a>**Scheduling (`pg_cron` or external):** `ash.start()` registers `pg_cron` jobs when installed in `cron.database_name`; without `pg_cron`, call `CALL ash.run_take_sample()` from any external scheduler at the configured interval. See [Scheduling](docs/REFERENCE.md#scheduling).
-- <a id="upgrade-to-20-rc-1"></a><a id="upgrade-to-20-rc-2"></a><a id="upgrade-to-20-rc-3"></a><a id="upgrade-to-20-rc-4"></a><a id="rc-upgrade-safety"></a>**Upgrading from 1.x or earlier 2.0 RCs:** 2.0 replaces the 1.x reader functions with the unified AAS API; see [Upgrade to 2.0 rc 4](docs/REFERENCE.md#upgrade-to-20-rc-4).
+- <a id="upgrade-to-20-rc-1"></a><a id="upgrade-to-20-rc-2"></a><a id="upgrade-to-20-rc-3"></a><a id="upgrade-to-20-rc-4"></a><a id="upgrade-to-20-rc-5"></a><a id="rc-upgrade-safety"></a>**Upgrading:** 2.0 replaces the 1.x readers with the unified AAS API; see [Upgrade to 2.0 rc 5](docs/REFERENCE.md#upgrade-to-20-rc-5).
 - **Try in 2 minutes on Docker:** Run the self-contained [before/after lock lab](examples/README.md#beforeafter-lock-lab).
 
 <a id="sql-tools-for-the-investigation"></a>

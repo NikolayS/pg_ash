@@ -7,7 +7,7 @@
 
 /*
  * pg_ash: Active Session History for Postgres
- * Version: 2.0 rc 4
+ * Version: 2.0 rc 5
  * Fresh install (driver): send this file as one plain-SQL query in autocommit mode
  * Fresh install (psql): use sql/ash-install.sql instead
  * Upgrade from 1.0: \i sql/migrations/ash-1.0-to-1.1.sql, then \i sql/migrations/ash-1.1-to-1.2.sql, then \i sql/migrations/ash-1.2-to-1.3.sql, then \i sql/migrations/ash-1.3-to-1.4.sql, then \i sql/migrations/ash-1.4-to-1.5.sql, then \i sql/migrations/ash-1.5-to-2.0.sql
@@ -311,7 +311,7 @@ create table if not exists ash.config (
   include_bg_workers         bool not null default false,
   debug_logging              bool not null default false,
   encoding_version           smallint not null default 1,
-  version                    text not null default '2.0-rc4',
+  version                    text not null default '2.0-rc5',
   rotated_at                 timestamptz not null default clock_timestamp(),
   installed_at               timestamptz not null default clock_timestamp(),
   rollup_1m_retention_days   smallint not null default 30
@@ -535,8 +535,8 @@ $$Internal trigger enforcing rotation and retention geometry whenever its ash.co
  * fresh 2.0 install and an upgrade chain landing on 2.0 (the CI
  * schema-equivalence check).
  */
-update ash.config set version = '2.0-rc4' where singleton;
-alter table ash.config alter column version set default '2.0-rc4';
+update ash.config set version = '2.0-rc5' where singleton;
+alter table ash.config alter column version set default '2.0-rc5';
 
 /*
  * Wait event dictionary.
@@ -9338,6 +9338,9 @@ begin
    * top-1 in at least one bucket. A spike event dominant in a single bucket —
    * the very bucket under investigation — would otherwise never make the
    * window-wide top-3 and disappear into Other, hiding the culprit.
+   * Series order is stable across buckets: CPU* is pinned first (left-anchored
+   * baseline) when present, then wait events by window total descending
+   * (alphabetical tie-breaker), with Other last.
    * Calendar-aligned buckets (floored to bucket relative to ash.epoch(),
    * midnight UTC), matching timeline(); edge buckets divide by their
    * in-window coverage.
@@ -9354,14 +9357,17 @@ begin
       select ev, sum(cnt) as tot from bucket_events group by ev
     ),
     wtop as (
-      select ev from totals order by tot desc limit greatest(n, 0)
+      select ev from totals order by tot desc, ev collate "C" limit greatest(n, 0)
     ),
     btop as (
       select distinct on (bstart) ev from bucket_events
-      order by bstart, cnt desc, ev
+      order by bstart, cnt desc, ev collate "C"
     ),
     series as materialized (
-      select array_agg(totals.ev order by totals.tot desc) as top_events
+      select array_agg(
+        totals.ev
+        order by (totals.ev is distinct from 'CPU*'), totals.tot desc, totals.ev collate "C"
+      ) as top_events
       from totals
       where totals.ev in (select ev from wtop union select ev from btop)
     ),
@@ -9618,7 +9624,7 @@ comment on function ash.report(timestamptz, timestamptz, int, int) is
 $$Returns one machine-readable jsonb load report (US-8) for effective minute-aligned [from, to) bounds. With no bounds, it reads the last 1 day. With only until, it reads the preceding 1 hour. Inverted requested bounds raise an error. Otherwise, the function floors both endpoints to UTC minute boundaries. Equal or ordered same-minute bounds expand to one minute. The integer timestamp horizon caps that interval. coverage.from/to expose the effective interval. Per wait class (cpu=CPU*, io=IO, ipc=IPC, lock=Lock, lwlock=LWLock, buffer=Buffer; total = their sum) at 1-minute resolution: aas_avg / aas_worst1m / aas_p99 / aas_p999. Plus top_events_{worst1m,p99,p999} (keys io/ipc/lock/lwlock/buffer, entries "event(aas)") and top_queryids_{worst1m,p99,p999} (keys total+the five non-cpu classes, entries "queryid(aas)"). Query attribution is decided per extreme minute: a top_queryids key appears when raw samples still cover that class's worst/percentile minute(s), even if the window start predates raw retention (percentile sets attribute over their raw-covered minutes). top_queryids_available (boolean, always present) says whether any attribution was possible — branch on it, not on key absence. coverage {from, to, source, minutes_expected, minutes_with_data, raw_retention_start} reconciles the payload against ash.aas()/ash.top() and flags degraded resolution; raw_retention_start is the logical planning/loss boundary, not the physical query-attribution cutoff. vcpus (echoed, never used) and cluster_name are pass-throughs. Base metrics and top events read ash.rollup_1m; top query IDs additionally read raw samples for eligible extreme minutes. If it has no coverage for the window, returns null even when raw or rollup_1h has coverage, emits a NOTICE naming that source, and never raises for missing coverage. Payload contract is frozen per 2.0 minor line (keys only added, never renamed/removed); scoring/normalization is the consumer's job.$$;
 
 comment on function ash.chart(timestamptz, timestamptz, interval, int, int, boolean) is
-$$Human render helper: stacked ASCII per-bucket AAS chart over [since, until) (default last 1 hour). Series/legend = the window-wide top n wait events PLUS any event that is top-1 in at least one bucket, plus Other. bucket => null auto-selects grain by span. On rollup_1h the chart snaps partial bounds/buckets outward and emits a NOTICE naming source and effective plan; it never silently falls through to unavailable rollup_1m data. Presentation-only (bucket_start, aas, detail, chart); for typed data use ash.timeline(). Enable ANSI color with color => true or "set ash.color = on".$$;
+$$Human render helper: stacked ASCII per-bucket AAS chart over [since, until) (default last 1 hour). Series/legend = the window-wide top n wait events PLUS any event that is top-1 in at least one bucket, plus Other. Series order pins CPU* first when present, followed by wait events by window total descending (alphabetical tie-breaker) and Other last. bucket => null auto-selects grain by span. On rollup_1h the chart snaps partial bounds/buckets outward and emits a NOTICE naming source and effective plan; it never silently falls through to unavailable rollup_1m data. Presentation-only (bucket_start, aas, detail, chart); for typed data use ash.timeline(). Enable ANSI color with color => true or "set ash.color = on".$$;
 
 comment on function ash.summary(timestamptz, timestamptz) is
 $$Human render helper: key/value AAS overview for one window [since, until) (default last 1 hour) — the companion to ash.periods(). Returns (metric, value): headline effective period bounds/source, buckets_with_data, avg/peak/p99 AAS, backend_seconds, databases_active, and top waits/queries. drill_source, drill_period_start/end, and drill_effective_bucket separately disclose the shared wait/query drill plan, which may widen beyond the headline's minute-precise window on rollup_1h. Presentation-only; source = rollup_1h_flat means the bucket count is hourly. For typed data use ash.aas() and ash.top().$$;
