@@ -491,5 +491,92 @@ begin
   assert exists (select 1 from ash.chart(v_from, v_to)
                  where bucket_start is null and chart is not null),
      'chart should emit a legend row';
+
+  -- Stable series ordering: CPU* is pinned first even though IO:DataFileRead
+  -- has a larger window total (39 vs 15), followed by waits by total DESC.
+  select chart into v_val from ash.chart(v_from, v_to) where bucket_start is null;
+  assert v_val = '█ CPU*  ▓ IO:DataFileRead  ░ Lock:tuple  · Other',
+    'chart legend must pin CPU* first then waits DESC, got: ' || v_val;
+
+  -- Every bucket bar and detail follow the same stable left-to-right order.
+  select detail into v_val
+  from ash.chart(v_from, v_to)
+  where bucket_start = v_from + interval '2 minutes';
+  assert v_val like 'CPU*=% IO:DataFileRead=% Lock:tuple=%',
+    'spike bucket detail must list CPU* before IO then Lock, got: ' || v_val;
+
+  select chart into v_val
+  from ash.chart(v_from, v_to, width => 40)
+  where bucket_start = v_from + interval '2 minutes';
+  assert position('█' in v_val) > 0
+     and position('▓' in v_val) > position('█' in v_val)
+     and position('░' in v_val) > position('▓' in v_val),
+    'spike bucket bar must stack CPU* (█) before IO (▓) before Lock (░), got: ' || v_val;
+
+  -- Colored chart preserves the exact same CPU*-first order (green before blue before red).
+  select chart into v_val
+  from ash.chart(v_from, v_to, color => true)
+  where bucket_start is null;
+  assert position(ash._wait_color('CPU*', true) in v_val) > 0
+     and position(ash._wait_color('IO:DataFileRead', true) in v_val)
+         > position(ash._wait_color('CPU*', true) in v_val)
+     and position(ash._wait_color('Lock:tuple', true) in v_val)
+         > position(ash._wait_color('IO:DataFileRead', true) in v_val),
+    'colored chart legend must keep CPU* green before IO blue before Lock red';
+
   raise notice 'ash.summary + ash.chart PASSED';
+end $$;
+
+-- --- ash.chart ordering edge cases (no CPU*, alphabetical tie-break, n cap) --
+do $$
+declare
+  v_cpu smallint; v_io smallint; v_lw smallint; v_lock smallint;
+  v_end timestamptz := date_trunc('hour', now() - interval '2 hours');
+  v_ts int4;
+  v_legend text;
+begin
+  select id into v_cpu  from ash.wait_event_map where type = 'CPU*'   and event = 'CPU*';
+  select id into v_io   from ash.wait_event_map where type = 'IO'     and event = 'DataFileRead';
+  select id into v_lw   from ash.wait_event_map where type = 'LWLock' and event = 'WALWrite';
+  select id into v_lock from ash.wait_event_map where type = 'Lock'   and event = 'tuple';
+
+  -- Case 1: Window without CPU* orders strictly by total DESC.
+  v_ts := ash.ts_from_timestamptz(v_end - interval '20 minutes');
+  insert into ash.rollup_1m (ts, datid, samples, peak_backends, wait_counts, query_counts)
+  values (v_ts, 0::oid, 60, 10, array[v_io, 100, v_lock, 300, v_lw, 200]::int4[], '{}'::int8[]);
+
+  select chart into v_legend
+  from ash.chart(ash.ts_to_timestamptz(v_ts), ash.ts_to_timestamptz(v_ts + 60), n => 3)
+  where bucket_start is null;
+  assert v_legend = '█ Lock:tuple  ▓ LWLock:WALWrite  ░ IO:DataFileRead  · Other',
+    'no-CPU* legend must sort waits strictly by total DESC, got: ' || v_legend;
+  delete from ash.rollup_1m where ts = v_ts and datid = 0::oid;
+
+  -- Case 2: Equal totals tie-break alphabetically in both wtop (n => 2) and series.
+  -- Put Lock:tuple ahead of LWLock:WALWrite in wait_counts; IO wins btop (alphabetical),
+  -- wtop picks IO + LWLock (alphabetical), leaving Lock:tuple in Other.
+  v_ts := ash.ts_from_timestamptz(v_end - interval '15 minutes');
+  insert into ash.rollup_1m (ts, datid, samples, peak_backends, wait_counts, query_counts)
+  values (v_ts, 0::oid, 60, 10, array[v_lock, 100, v_lw, 100, v_io, 100]::int4[], '{}'::int8[]);
+
+  select chart into v_legend
+  from ash.chart(ash.ts_to_timestamptz(v_ts), ash.ts_to_timestamptz(v_ts + 60), n => 2)
+  where bucket_start is null;
+  assert v_legend = '█ IO:DataFileRead  ▓ LWLock:WALWrite  · Other',
+    'tied totals must break alphabetically in wtop and series, got: ' || v_legend;
+  delete from ash.rollup_1m where ts = v_ts and datid = 0::oid;
+
+  -- Case 3: Tiny CPU* outside wtop U btop stays in Other (does not bypass n).
+  v_ts := ash.ts_from_timestamptz(v_end - interval '10 minutes');
+  insert into ash.rollup_1m (ts, datid, samples, peak_backends, wait_counts, query_counts)
+  values (v_ts, 0::oid, 60, 10, array[v_lock, 500, v_cpu, 5]::int4[], '{}'::int8[]);
+
+  select chart into v_legend
+  from ash.chart(ash.ts_to_timestamptz(v_ts), ash.ts_to_timestamptz(v_ts + 60), n => 1)
+  where bucket_start is null;
+  assert v_legend = '█ Lock:tuple  · Other',
+    'CPU* outside wtop U btop must stay in Other, got: ' || v_legend;
+  delete from ash.rollup_1m where ts = v_ts and datid = 0::oid;
+
+  raise notice 'ash.chart ordering edge cases PASSED';
 end $$;

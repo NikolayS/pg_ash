@@ -1,6 +1,6 @@
 status	813e5ab1a2498b6c621640e330accee1f8f4a1ac84f2fee4dd1a56a55d59ce8e	ash.status() — collection settings
 periods	86a64970247c5ea2c63b244ca852e35d7b649b797bff7be889bef0574ae3cc66	ash.periods() — multi-horizon triage
-chart	2ee35e053257cbf0117d8931f653b60c16f687ded84f2939b3c6cbfed75ee283	ash.chart() — 1. When did load spike?
+chart	d7dee533ef5e99c684f0ffe03ed7551ceb41970b580772545dc6ae22264093ed	ash.chart() — 1. When did load spike?
 top_event	44d5b7489fd7bfd1cdb866fb0956ae237f81802665a3af3e588decf37b2a4fa8	ash.top('wait_event') — 2. What were sessions waiting for?
 top_query	8aa193b0eccb14aa2467f7b6e7974a9060f0aaa6acc9018edf4501b62b6ea82a	ash.top('query_id') — 3. Which statements hit the wait?
 compare	5454835282ed5f1c88446d963ee96722e0569fb94bbca85f489c882210357f6d	ash.compare() — 4. Incident vs calm baseline

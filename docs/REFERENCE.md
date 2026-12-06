@@ -122,6 +122,7 @@ Enable ANSI colors for the session:
 set ash.color = on;
 ```
 
+Series order is stable across every bucket: `CPU*` is pinned first as a left-anchored baseline when present in the legend, followed by wait events in descending order of window total (alphabetical tie-breaker), with `Other` last.
 The chart uses glyphs as well as colors, but glyphs repeat when there are more than four series.
 Use the legend and typed `ash.top()` results when color or repeated glyphs make a series hard to distinguish.
 

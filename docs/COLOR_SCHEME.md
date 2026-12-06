@@ -46,9 +46,9 @@ GNOME Terminal, VS Code integrated terminal, etc.).
 
 ## Block characters
 
-In `ash.chart()`, ranks 1 through 3 use distinct block characters, rank 4 and above share `▒`, and `Other` uses `·`, so the main breakdown stays readable without color:
+In `ash.chart()`, `CPU*` is pinned to series position 1 when present, followed by wait events in descending order of total window AAS (with alphabetical tie-breaking), and `Other` last. Positions 1 through 3 use distinct block characters, position 4 and above share `▒`, and `Other` uses `·`, so the main breakdown stays readable without color:
 
-| Rank | Character | Name |
+| Series position | Character | Name |
 |---|---|---|
 | 1 | █ | Full block |
 | 2 | ▓ | Dark shade |
