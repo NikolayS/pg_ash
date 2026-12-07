@@ -81,4 +81,6 @@
 --     active-slots window would hide rows the caller can prove exist in
 --     other partitions. It keeps the silent ts_from_timestamptz int4 clamp
 --     from #63 instead. (#69)
+\set ON_ERROR_ROLLBACK off
+\set ON_ERROR_STOP on
 \ir ../ash-install.sql
