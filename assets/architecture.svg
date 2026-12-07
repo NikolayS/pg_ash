@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 374" width="960" height="374" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">pg_ash zero-bloat 3-tier ring buffer and rollup architecture</title>
+  <desc id="arch-desc">Architecture diagram showing 1-second snapshots from pg_stat_activity flowing into a 3-slot TRUNCATE-rotated raw ring buffer (1-2 days, ~92 MiB), aggregating into 1-minute rollups (30 days, ~45 MiB/db) and 1-hour rollups (5 years, ~157 MiB/db), and served by unified 2.0 SQL readers.</desc>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#5D7882"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#50FA7B"/>
+    </marker>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- Outer frame -->
+  <rect x="0" y="0" width="960" height="374" fill="#0A1416" rx="14"/>
+  <rect x="12" y="12" width="936" height="350" rx="10" fill="#0D1618" stroke="#25383D" stroke-width="1"/>
+
+  <!-- Header bar -->
+  <path d="M22 12 H938 A10 10 0 0 1 948 22 V50 H12 V22 A10 10 0 0 1 22 12 Z" fill="#16262A"/>
+  <line x1="12" y1="50" x2="948" y2="50" stroke="#25383D" stroke-width="1"/>
+  <text x="32" y="36" class="mono" font-size="12.5" font-weight="600" fill="#E6EDF3" letter-spacing="0.4">ZERO-BLOAT 3-TIER RING BUFFER &amp; ROLLUPS</text>
+  <text x="928" y="36" text-anchor="end" class="mono" font-size="11.5" fill="#8EA3AA">Pure SQL · PG 14–19 · No C extension</text>
+
+  <!-- ==================== COLUMN 1: SAMPLER (x=30..236) ==================== -->
+  <text x="30" y="74" class="mono" font-size="10.5" font-weight="600" fill="#7F949B" letter-spacing="0.6">1. CAPTURE</text>
+
+  <!-- Source card -->
+  <rect x="30" y="84" width="206" height="76" rx="8" fill="#111E22" stroke="#25383D" stroke-width="1"/>
+  <text x="46" y="108" class="mono" font-size="12.5" font-weight="700" fill="#E6EDF3">pg_stat_activity</text>
+  <text x="46" y="128" class="sans" font-size="11.5" fill="#9EB2B9">Active + idle-in-tx backends</text>
+  <text x="46" y="145" class="mono" font-size="10.5" fill="#7F949B">wait_event + query_id</text>
+
+  <!-- Vertical arrow between capture cards -->
+  <line x1="133" y1="160" x2="133" y2="191" stroke="#50FA7B" stroke-width="1.5" marker-end="url(#arrow-green)"/>
+  <text x="143" y="180" class="mono" font-size="10.5" fill="#50FA7B">every 1s</text>
+
+  <!-- Sampler card -->
+  <rect x="30" y="196" width="206" height="106" rx="8" fill="#111E22" stroke="#25383D" stroke-width="1"/>
+  <text x="46" y="219" class="mono" font-size="11.5" font-weight="700" fill="#50FA7B">ash.run_take_sample()</text>
+  <text x="46" y="238" class="sans" font-size="11" fill="#9EB2B9">pg_cron or external scheduler</text>
+  <rect x="46" y="249" width="174" height="39" rx="5" fill="#0A1416" stroke="#213339" stroke-width="1"/>
+  <text x="53" y="265" class="mono" font-size="9.5" fill="#E6EDF3">1 row / active DB / tick</text>
+  <text x="53" y="280" class="mono" font-size="8.8" fill="#9EB2B9">int4[] [-wait, cnt, map_ids...]</text>
+
+  <!-- Connector: Sampler -> Tier 1 -->
+  <path d="M236 226 H254 V126 H270" fill="none" stroke="#50FA7B" stroke-width="1.5" marker-end="url(#arrow-green)"/>
+
+  <!-- ==================== COLUMN 2: 3-TIER STORAGE (x=276..668) ==================== -->
+  <text x="276" y="74" class="mono" font-size="10.5" font-weight="600" fill="#7F949B" letter-spacing="0.6">2. THREE-TIER STORAGE</text>
+
+  <!-- Tier 1: Raw Ring -->
+  <rect x="276" y="84" width="392" height="94" rx="8" fill="#111E22" stroke="#25383D" stroke-width="1"/>
+  <text x="292" y="106" class="sans" font-size="12.5" font-weight="700" fill="#E6EDF3">Tier 1 · Raw Ring Buffer</text>
+  <text x="652" y="106" text-anchor="end" class="mono" font-size="11" fill="#50FA7B">1–2 days · ~92 MiB</text>
+
+  <!-- 3 partition slots inside Tier 1 (matches ash.rotate() & ash._active_slots() for current_slot=0) -->
+  <rect x="292" y="117" width="110" height="34" rx="5" fill="#0D1618" stroke="#50FA7B" stroke-width="1"/>
+  <text x="347" y="132" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#E6EDF3">sample_0</text>
+  <text x="347" y="145" text-anchor="middle" class="mono" font-size="9.5" fill="#50FA7B">active write</text>
+
+  <line x1="402" y1="134" x2="413" y2="134" stroke="#5D7882" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+  <rect x="417" y="117" width="110" height="34" rx="5" fill="#0D1618" stroke="#2E4349" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="472" y="132" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#E6EDF3">sample_1</text>
+  <text x="472" y="145" text-anchor="middle" class="mono" font-size="9.5" fill="#8EA3AA">empty · next</text>
+
+  <line x1="527" y1="134" x2="538" y2="134" stroke="#5D7882" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+  <rect x="542" y="117" width="110" height="34" rx="5" fill="#0D1618" stroke="#2E4349" stroke-width="1"/>
+  <text x="597" y="132" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#E6EDF3">sample_2</text>
+  <text x="597" y="145" text-anchor="middle" class="mono" font-size="9" fill="#FF79C6">retained · TRUNCATE</text>
+
+  <text x="292" y="168" class="mono" font-size="10" fill="#8EA3AA">ash.rotate(): switch to empty slot, TRUNCATE oldest · 0 bloat</text>
+
+  <!-- Arrow Tier 1 -> Tier 2 -->
+  <line x1="472" y1="178" x2="472" y2="195" stroke="#5D7882" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <text x="482" y="191" class="mono" font-size="9.5" fill="#7F949B">run_rollup_minute()</text>
+
+  <!-- Tier 2: 1m Rollups -->
+  <rect x="276" y="200" width="392" height="44" rx="8" fill="#111E22" stroke="#25383D" stroke-width="1"/>
+  <text x="292" y="220" class="sans" font-size="12" font-weight="700" fill="#E6EDF3">Tier 2 · 1m Rollups</text>
+  <text x="418" y="220" class="mono" font-size="11" fill="#00C8FF">ash.rollup_1m</text>
+  <text x="652" y="220" text-anchor="end" class="mono" font-size="10.5" fill="#9EB2B9">30d · ~45 MiB/db</text>
+  <text x="292" y="236" class="sans" font-size="10.5" fill="#7F949B">Per-minute wait &amp; query counts; backs ash.report()</text>
+
+  <!-- Arrow Tier 2 -> Tier 3 -->
+  <line x1="472" y1="244" x2="472" y2="257" stroke="#5D7882" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <text x="482" y="255" class="mono" font-size="9.5" fill="#7F949B">run_rollup_hour()</text>
+
+  <!-- Tier 3: 1h Rollups -->
+  <rect x="276" y="262" width="392" height="40" rx="8" fill="#111E22" stroke="#25383D" stroke-width="1"/>
+  <text x="292" y="281" class="sans" font-size="12" font-weight="700" fill="#E6EDF3">Tier 3 · 1h Rollups</text>
+  <text x="418" y="281" class="mono" font-size="11" fill="#00C8FF">ash.rollup_1h</text>
+  <text x="652" y="281" text-anchor="end" class="mono" font-size="10.5" fill="#9EB2B9">5y · ~157 MiB/db</text>
+  <text x="292" y="295" class="sans" font-size="10.5" fill="#7F949B">Compact multi-year baseline &amp; minute-grain extrema</text>
+
+  <!-- Connectors: Tiers -> Readers -->
+  <line x1="668" y1="131" x2="704" y2="131" stroke="#5D7882" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <line x1="668" y1="222" x2="704" y2="222" stroke="#5D7882" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <line x1="668" y1="282" x2="704" y2="282" stroke="#5D7882" stroke-width="1.4" marker-end="url(#arrow)"/>
+
+  <!-- ==================== COLUMN 3: UNIFIED 2.0 READERS (x=710..930) ==================== -->
+  <text x="710" y="74" class="mono" font-size="10.5" font-weight="600" fill="#7F949B" letter-spacing="0.6">3. UNIFIED 2.0 READERS</text>
+
+  <rect x="710" y="84" width="220" height="218" rx="8" fill="#111E22" stroke="#25383D" stroke-width="1"/>
+  <text x="726" y="106" class="sans" font-size="12" font-weight="700" fill="#E6EDF3">Auto tier selection</text>
+  <text x="726" y="122" class="sans" font-size="10.5" fill="#8EA3AA">Aggregates pick finest tier</text>
+
+  <!-- Reader rows (clean tspan spacing) -->
+  <rect x="724" y="133" width="192" height="27" rx="5" fill="#0D1618" stroke="#213339" stroke-width="1"/>
+  <text x="734" y="150.5" class="mono" font-size="10.5">
+    <tspan fill="#50FA7B" font-weight="600">chart()</tspan><tspan fill="#8EA3AA"> · timeline()</tspan>
+  </text>
+
+  <rect x="724" y="166" width="192" height="27" rx="5" fill="#0D1618" stroke="#213339" stroke-width="1"/>
+  <text x="734" y="183.5" class="mono" font-size="10">
+    <tspan fill="#E6EDF3" font-weight="600">top()</tspan><tspan fill="#8EA3AA"> · aas() · compare()</tspan>
+  </text>
+
+  <rect x="724" y="199" width="192" height="27" rx="5" fill="#0D1618" stroke="#213339" stroke-width="1"/>
+  <text x="734" y="216.5" class="mono" font-size="10.5">
+    <tspan fill="#E6EDF3" font-weight="600">periods()</tspan><tspan fill="#8EA3AA"> · summary()</tspan>
+  </text>
+
+  <rect x="724" y="232" width="192" height="27" rx="5" fill="#0D1618" stroke="#213339" stroke-width="1"/>
+  <text x="734" y="249.5" class="mono" font-size="10.5">
+    <tspan fill="#00C8FF" font-weight="600">report()</tspan><tspan fill="#8EA3AA" class="sans">  JSONB for LLMs</tspan>
+  </text>
+
+  <rect x="724" y="265" width="192" height="27" rx="5" fill="#0D1618" stroke="#213339" stroke-width="1"/>
+  <text x="734" y="282.5" class="mono" font-size="10.5">
+    <tspan fill="#E6EDF3" font-weight="600">samples()</tspan><tspan fill="#8EA3AA" class="sans">  raw ring / CSV</tspan>
+  </text>
+
+  <!-- ==================== FOOTER TELEMETRY STRIP ==================== -->
+  <line x1="12" y1="322" x2="948" y2="322" stroke="#213339" stroke-width="1"/>
+  <path d="M12 322 H948 V352 A10 10 0 0 1 938 362 H22 A10 10 0 0 1 12 352 Z" fill="#121E22"/>
+  <text x="480" y="346" text-anchor="middle" class="mono" font-size="10.2">
+    <tspan fill="#8EA3AA">PG 18.7 (8 vCPU, 100 sessions, cron.log_run=off):  </tspan><tspan fill="#50FA7B" font-weight="600">~0.22% CPU</tspan><tspan fill="#4E666E"> · </tspan><tspan fill="#E6EDF3" font-weight="600">-0.70% RO TPS</tspan><tspan fill="#4E666E"> · </tspan><tspan fill="#E6EDF3" font-weight="600">75.7 MiB/d WAL</tspan><tspan fill="#8EA3AA"> (11.4 unlogged)</tspan>
+  </text>
+</svg>
