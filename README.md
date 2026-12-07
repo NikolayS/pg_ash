@@ -18,13 +18,15 @@
 
 When latency spikes at 3 AM and calms down before you open `psql`, `pg_stat_activity` only shows what is running right now, and `pg_stat_statements` aggregates counters without telling you when the spike occurred or which wait events drove it.
 
-`pg_ash` brings **Active Session History (ASH)** to Postgres in one SQL file, with no C extensions, no `shared_preload_libraries`, and no restarts:
+`pg_ash` brings **Active Session History (ASH)** to Postgres in one SQL file, with no C extensions, no `shared_preload_libraries`, and no restarts.
+
+![How to read AAS vs vCPUs across headroom, CPU saturation, and lock contention](assets/aas_concept.svg)
 
 - **ASH (Active Session History):** Every second, `pg_ash` snapshots active client backends plus `idle in transaction` sessions from `pg_stat_activity` (background and parallel workers are opt-in via `include_bg_workers`), recording each session's wait event and `query_id`. You can query what Postgres was doing minute by minute after the incident has passed.
 - **AAS (Average Active Sessions):** The average number of concurrent sampled sessions over a time window (`DB time / wall time`). Compare AAS against your host's vCPU count, remembering that window averages can hide short bursts:
   - **`AAS < vCPUs`:** CPU headroom is generally available (though short spikes, excluded background workers, or a localized row lock can still stall specific queries at low average AAS).
-  - **`AAS ≈ vCPUs`:** CPU saturation when dominated by `CPU*`.
-  - **`AAS >> vCPUs`:** sessions are queuing, either on the OS CPU run queue when dominated by `CPU*` or on contention (`Lock`, `IO`, `LWLock`, `IdleTx`, or `Client`) when dominated by wait events.
+  - **`AAS ≥ vCPUs` (`CPU*`-dominated):** CPU saturation, with excess sessions queuing on the OS CPU run queue.
+  - **`AAS >> vCPUs` (wait-dominated):** sessions are piling up on contention (`Lock`, `IO`, `LWLock`, `IdleTx`, or `Client`) while actual CPU work often drops.
 - **Wait events, `CPU*`, and `IdleTx`:** Each sampled backend records `wait_event_type:wait_event` (such as `Lock:transactionid` or `IO:DataFileRead`). When `wait_event` is `NULL`, active backends are labelled `CPU*` (executing on CPU or inside an uninstrumented code path; see [gaps.wait.events](https://gaps.wait.events)) and idle-in-transaction backends are labelled `IdleTx`.
 - **Three-tier retention:** Raw samples live in a rotating ring buffer (1–2 days by default), `1m` rollups stay for 30 days, and `1h` rollups stay for 5 years. Aggregate readers (`periods`, `aas`, `timeline`, `top`, `compare`, `summary`) pick the finest tier automatically and report which tier they used; `ash.chart()` also picks tiers automatically, `ash.samples()` reads raw samples only, and `ash.report()` reads `rollup_1m` (with raw attribution for extreme minutes).
 
@@ -69,16 +71,13 @@ select ash.uninstall('yes');
 
 ## Incident walkthrough
 
-A real lock storm in Postgres 18, diagnosed in five queries after load has already returned to normal.
+A real row-lock storm in Postgres 18, diagnosed in four steps after load has already returned to normal.
 
-### 1. Check every time horizon and plot the timeline
+### 1. Spot the spike on the AAS timeline
 
-Start with `ash.periods()` to compare recent load (`1m`, `5m`) against longer horizons (`1h` to `1mo`), then draw the stacked AAS chart with `ash.chart()`:
+Plot the stacked AAS timeline with `ash.chart()`. `CPU*` stays anchored at the left edge across every bucket so you can see CPU work shrink during contention while wait events stack to its right:
 
 ```sql
-select period, source, buckets_with_data, avg_aas, peak_aas, p99_aas
-from ash.periods();
-
 \set since '2026-12-04 19:36:00-08'
 \set until '2026-12-04 20:00:00-08'
 
@@ -86,9 +85,9 @@ select to_char(bucket_start, 'HH24:MI') as bucket, to_char(aas, '90.00') as aas,
 from ash.chart(since => :'since', until => :'until', bucket => '2 minutes', n => 5, width => 66, color => true) :color
 ```
 
-![ash.chart() stacked AAS timeline with ANSI colors](assets/chart.svg)
+![ash.chart() stacked AAS timeline with CPU* anchored left and 24-bit ANSI wait colors](assets/chart.svg)
 
-`psql`'s aligned formatter escapes ANSI color bytes, so add a `:color` macro to `~/.psqlrc` (or pass `color => false` for plain block glyphs `█`, `▓`, `░`, `▒`, `·`):
+`psql`'s aligned formatter escapes ANSI color bytes, so add a `:color` macro to `~/.psqlrc` (or omit `color => true` for plain block glyphs `█`, `▓`, `░`, `▒`, `·`):
 
 ```sql
 -- ~/.psqlrc (psql 16+; fast unaligned passthrough)
@@ -97,9 +96,9 @@ from ash.chart(since => :'since', until => :'until', bucket => '2 minutes', n =>
 
 Colors follow standard wait classes (green = `CPU*`, red = `Lock`, blue = `IO`, pink = `LWLock`, cyan = `IPC`, yellow = `Client` and `IdleTx`, orange = `Timeout`, teal = `BufferPin` and Postgres 19 `Buffer`). For portable `psql` color macros and palette details, see [docs/COLOR_SCHEME.md](docs/COLOR_SCHEME.md#psql-and-ansi-codes).
 
-### 2. Rank waits, map to statements, and diff against baseline
+### 2. Rank wait events during the spike
 
-The chart isolates the spike to `19:44`–`19:49` (13.00 AAS peak vs ~1.8 AAS calm baseline). Narrow the window to see what sessions waited on, which statement hit the wait, and what changed from baseline:
+The chart isolates the spike to `19:44`–`19:49` (13.00 AAS peak vs ~1.8 AAS calm baseline). Drill into that window with `ash.top('wait_event')`:
 
 ```sql
 \set storm_since '2026-12-04 19:44:00-08'
@@ -107,23 +106,37 @@ The chart isolates the spike to `19:44`–`19:49` (13.00 AAS peak vs ~1.8 AAS ca
 \set base_since  '2026-12-04 19:36:00-08'
 \set base_until  '2026-12-04 19:44:00-08'
 
--- rank wait events during the spike
 select key, avg_aas, peak_aas, p99_aas, pct
 from ash.top('wait_event', since => :'storm_since', until => :'storm_until', n => 6);
 ```
 
-![ash.top('wait_event') during lock storm](assets/top_event.svg)
+| `key` | `avg_aas` | `peak_aas` | `p99_aas` | `pct` |
+|---|---:|---:|---:|---:|
+| `Lock:transactionid` | 8.10 | 9.17 | 9.15 | 62.39 |
+| `Lock:tuple` | 2.90 | 5.50 | 5.39 | 22.34 |
+| `CPU*` | 1.05 | 1.17 | 1.16 | 8.09 |
+| `IO:DataFileRead` | 0.28 | 0.58 | 0.57 | 2.18 |
+| `IO:WalWrite` | 0.23 | 0.42 | 0.41 | 1.80 |
+| `IdleTx` | 0.17 | 0.25 | 0.25 | 1.28 |
+
+### 3. Pinpoint the statement and diff against baseline
+
+Map the dominant wait to normalized SQL statements with `ash.top('query_id')`, then diff the storm against the preceding calm baseline with `ash.compare()`:
 
 ```sql
--- map the dominant wait to normalized SQL statements
 select key, left(query_text, 52) as query_text, avg_aas, pct
 from ash.top(
   'query_id',
   since => :'storm_since', until => :'storm_until',
   wait_event => 'Lock:transactionid', n => 3
 );
+```
 
--- compare the spike against the preceding calm baseline
+| `key` (`query_id`) | `query_text` | `avg_aas` | `pct` |
+|---|---|---:|---:|
+| `-6796648778530205384` | `UPDATE pgbench_accounts SET abalance = abalance + $1...` | 8.10 | 100.00 |
+
+```sql
 select key, avg_aas_1, avg_aas_2, avg_delta, pct_2
 from ash.compare(
   :'base_since', :'base_until', :'storm_since', :'storm_until',
@@ -131,15 +144,24 @@ from ash.compare(
 );
 ```
 
-![ash.compare() incident vs baseline](assets/compare.svg)
+| `key` | `avg_aas_1` (baseline) | `avg_aas_2` (storm) | `avg_delta` | `pct_2` |
+|---|---:|---:|---:|---:|
+| `Lock:transactionid` | | 8.10 | +8.10 | 62.39 |
+| `Lock:tuple` | | 2.90 | +2.90 | 22.34 |
+| `CPU*` | 1.76 | 1.05 | -0.71 | 8.09 |
+| `IO:DataFileRead` | | 0.28 | +0.28 | 2.18 |
+| `IO:WalWrite` | | 0.23 | +0.23 | 1.80 |
 
-In this capture, `Lock:transactionid` (+8.10 AAS, 62.39%) and `Lock:tuple` (+2.90 AAS, 22.34%) explain 85% of active session time, and 100% of `Lock:transactionid` comes from one statement (`-6796648778530205384`, `UPDATE pgbench_accounts SET abalance = abalance + $1...`), while `CPU*` dropped from 1.76 to 1.05 AAS.
+Diagnosis in seconds: `Lock:transactionid` (+8.10 AAS, 62.39%) and `Lock:tuple` (+2.90 AAS, 22.34%) explain 85% of active session time, and 100% of `Lock:transactionid` comes from one statement (`-6796648778530205384`), while `CPU*` dropped from 1.76 to 1.05 AAS.
 
-### 3. Inspect raw samples or export CSV
+### 4. Check horizons, inspect raw samples, or export CSV
 
-Use `ash.summary(since, until)` for a one-call human summary, or `ash.samples()` to inspect individual decoded samples and export an incident window to CSV:
+Use `ash.periods()` to compare trailing horizons (`1m` to `1mo`), `ash.summary(since, until)` for a one-call verdict, or `ash.samples()` to inspect individual decoded samples and export an incident window to CSV:
 
 ```sql
+select period, source, buckets_with_data, avg_aas, peak_aas, p99_aas
+from ash.periods();
+
 select sample_time, database_name, active_backends, wait_event, query_id, left(query_text, 60) as query_text
 from ash.samples(since => :'storm_since', until => :'storm_until', n => 20);
 
@@ -201,11 +223,25 @@ When an LLM has no direct database access, export a single `jsonb` document:
 select jsonb_pretty(ash.report(since => :'storm_since', until => :'storm_until', vcpus => 8, n => 2));
 ```
 
-![ash.report() machine-readable JSON output](assets/report.svg)
+```json
+{
+  "vcpus": 8,
+  "coverage": {
+    "from": "2026-12-04T19:44:00-08:00", "to": "2026-12-04T19:49:00-08:00",
+    "source": "rollup_1m", "minutes_expected": 5, "minutes_with_data": 5,
+    "raw_retention_start": "2026-12-02T20:28:00-08:00"
+  },
+  "aas_avg": { "cpu": 1.05, "lock": 11.00, "io": 0.60, "lwlock": 0.03, "ipc": 0.02, "buffer": 0.00, "total": 12.70 },
+  "aas_p99": { "cpu": 1.16, "lock": 11.00, "io": 0.67, "lwlock": 0.08, "ipc": 0.08, "buffer": 0.00, "total": 12.83 },
+  "top_events_p99": { "lock": ["transactionid(8.1)", "tuple(2.9)"], "ipc": ["ParallelFinish(0.1)"], "lwlock": ["BufferMapping(0.1)"], "io": [], "buffer": [] },
+  "top_queryids_p99": { "total": ["-6796648778530205384(11.3)", "-2538398869712507982(1.0)"], "lock": ["-6796648778530205384(11.0)"], "ipc": ["-2538398869712507982(0.1)"], "lwlock": ["-2538398869712507982(0.0)", "3886912043147135675(0.0)"] },
+  "top_queryids_available": true
+}
+```
 
-*Preview omits `vcpus` and trims `cluster_name`, `p999`, and `worst1m` keys for display height; the SQL call above returns the complete document.*
+*Excerpt from the Dec 4 storm capture (`aas_p999`, `aas_worst1m`, `top_events_{p999,worst1m}`, `top_queryids_{p999,worst1m}`, and `cluster_name` when set are also returned in the full document).*
 
-`ash.report()` returns `aas_avg`, `aas_p99`, `aas_p999`, and `aas_worst1m` across six classes (`cpu`, `io`, `ipc`, `lock`, `lwlock`, and Postgres 19 `buffer`), `top_events_*` for the five non-CPU classes, raw-backed `top_queryids_*` when raw samples cover those extreme minutes, and exact `coverage` bounds. `pg_ash` makes zero outbound LLM calls and emits only query IDs in `ash.report()` rather than SQL text; review query text from `ash.top()` or `ash.samples()` before sharing it outside your environment.
+`pg_ash` makes zero outbound LLM calls and emits only query IDs in `ash.report()` rather than SQL text; review query text from `ash.top()` or `ash.samples()` before sharing it outside your environment.
 
 - **Executable 5-step replay:** [examples/llm-investigation.sql](examples/llm-investigation.sql) and [captured output](examples/README.md#captured-run)
 - **Offline evidence contract:** [examples/llm-prompt.md](examples/llm-prompt.md)
@@ -236,6 +272,8 @@ Admin functions (including `start`, `stop`, `status`, `rotate`, `rebuild_partiti
 <a id="retention-and-storage"></a>
 
 ## How it works, storage, and overhead
+
+![pg_ash zero-bloat 3-tier ring buffer and rollup architecture](assets/architecture.svg)
 
 `pg_ash` writes one compact row per active database per second into a rotating ring of `N` partitions (`ash.sample_0` .. `ash.sample_{N-1}`, default `N = 3`). Each sample packs all active backends into a single `integer[]` (`-wait_id, count, map_id_1, ..., map_id_count`), and `ash.rotate()` recycles the oldest slot with `TRUNCATE`: zero `DELETE`, zero dead tuples, and zero table bloat.
 
