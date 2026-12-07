@@ -43,8 +43,8 @@
   <text x="46" y="219" class="mono" font-size="11.5" font-weight="700" fill="#50FA7B">ash.run_take_sample()</text>
   <text x="46" y="238" class="sans" font-size="11" fill="#9EB2B9">pg_cron or external scheduler</text>
   <rect x="46" y="249" width="174" height="39" rx="5" fill="#0A1416" stroke="#213339" stroke-width="1"/>
-  <text x="56" y="265" class="mono" font-size="10" fill="#E6EDF3">1 row / active DB / tick</text>
-  <text x="56" y="280" class="mono" font-size="9.5" fill="#9EB2B9">int4[] [-wait, cnt, qids...]</text>
+  <text x="53" y="265" class="mono" font-size="9.5" fill="#E6EDF3">1 row / active DB / tick</text>
+  <text x="53" y="280" class="mono" font-size="8.8" fill="#9EB2B9">int4[] [-wait, cnt, map_ids...]</text>
 
   <!-- Connector: Sampler -> Tier 1 -->
   <path d="M236 226 H254 V126 H270" fill="none" stroke="#50FA7B" stroke-width="1.5" marker-end="url(#arrow-green)"/>
@@ -57,24 +57,24 @@
   <text x="292" y="106" class="sans" font-size="12.5" font-weight="700" fill="#E6EDF3">Tier 1 · Raw Ring Buffer</text>
   <text x="652" y="106" text-anchor="end" class="mono" font-size="11" fill="#50FA7B">1–2 days · ~92 MiB</text>
 
-  <!-- 3 partition slots inside Tier 1 -->
+  <!-- 3 partition slots inside Tier 1 (matches ash.rotate() & ash._active_slots() for current_slot=0) -->
   <rect x="292" y="117" width="110" height="34" rx="5" fill="#0D1618" stroke="#50FA7B" stroke-width="1"/>
   <text x="347" y="132" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#E6EDF3">sample_0</text>
   <text x="347" y="145" text-anchor="middle" class="mono" font-size="9.5" fill="#50FA7B">active write</text>
 
   <line x1="402" y1="134" x2="413" y2="134" stroke="#5D7882" stroke-width="1.2" marker-end="url(#arrow)"/>
 
-  <rect x="417" y="117" width="110" height="34" rx="5" fill="#0D1618" stroke="#2E4349" stroke-width="1"/>
+  <rect x="417" y="117" width="110" height="34" rx="5" fill="#0D1618" stroke="#2E4349" stroke-width="1" stroke-dasharray="4 3"/>
   <text x="472" y="132" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#E6EDF3">sample_1</text>
-  <text x="472" y="145" text-anchor="middle" class="mono" font-size="9.5" fill="#8EA3AA">retained</text>
+  <text x="472" y="145" text-anchor="middle" class="mono" font-size="9.5" fill="#8EA3AA">empty · next</text>
 
   <line x1="527" y1="134" x2="538" y2="134" stroke="#5D7882" stroke-width="1.2" marker-end="url(#arrow)"/>
 
-  <rect x="542" y="117" width="110" height="34" rx="5" fill="#0D1618" stroke="#2E4349" stroke-width="1" stroke-dasharray="4 3"/>
+  <rect x="542" y="117" width="110" height="34" rx="5" fill="#0D1618" stroke="#2E4349" stroke-width="1"/>
   <text x="597" y="132" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#E6EDF3">sample_2</text>
-  <text x="597" y="145" text-anchor="middle" class="mono" font-size="9.5" fill="#FF79C6">TRUNCATE next</text>
+  <text x="597" y="145" text-anchor="middle" class="mono" font-size="9" fill="#FF79C6">retained · TRUNCATE</text>
 
-  <text x="292" y="168" class="mono" font-size="10" fill="#8EA3AA">ash.rotate(): TRUNCATE oldest slot · 0 DELETE · 0 bloat</text>
+  <text x="292" y="168" class="mono" font-size="10" fill="#8EA3AA">ash.rotate(): switch to empty slot, TRUNCATE oldest · 0 bloat</text>
 
   <!-- Arrow Tier 1 -> Tier 2 -->
   <line x1="472" y1="178" x2="472" y2="195" stroke="#5D7882" stroke-width="1.4" marker-end="url(#arrow)"/>
@@ -85,7 +85,7 @@
   <text x="292" y="220" class="sans" font-size="12" font-weight="700" fill="#E6EDF3">Tier 2 · 1m Rollups</text>
   <text x="418" y="220" class="mono" font-size="11" fill="#00C8FF">ash.rollup_1m</text>
   <text x="652" y="220" text-anchor="end" class="mono" font-size="10.5" fill="#9EB2B9">30d · ~45 MiB/db</text>
-  <text x="292" y="236" class="sans" font-size="10.5" fill="#7F949B">Per-minute wait &amp; query counts; backs ash.report() &amp; multi-day drills</text>
+  <text x="292" y="236" class="sans" font-size="10.5" fill="#7F949B">Per-minute wait &amp; query counts; backs ash.report()</text>
 
   <!-- Arrow Tier 2 -> Tier 3 -->
   <line x1="472" y1="244" x2="472" y2="257" stroke="#5D7882" stroke-width="1.4" marker-end="url(#arrow)"/>
@@ -117,8 +117,8 @@
   </text>
 
   <rect x="724" y="166" width="192" height="27" rx="5" fill="#0D1618" stroke="#213339" stroke-width="1"/>
-  <text x="734" y="183.5" class="mono" font-size="10.5">
-    <tspan fill="#E6EDF3" font-weight="600">top()</tspan><tspan fill="#8EA3AA"> · compare()</tspan>
+  <text x="734" y="183.5" class="mono" font-size="10">
+    <tspan fill="#E6EDF3" font-weight="600">top()</tspan><tspan fill="#8EA3AA"> · aas() · compare()</tspan>
   </text>
 
   <rect x="724" y="199" width="192" height="27" rx="5" fill="#0D1618" stroke="#213339" stroke-width="1"/>
@@ -139,7 +139,7 @@
   <!-- ==================== FOOTER TELEMETRY STRIP ==================== -->
   <line x1="12" y1="322" x2="948" y2="322" stroke="#213339" stroke-width="1"/>
   <path d="M12 322 H948 V352 A10 10 0 0 1 938 362 H22 A10 10 0 0 1 12 352 Z" fill="#121E22"/>
-  <text x="480" y="346" text-anchor="middle" class="mono" font-size="10.8">
-    <tspan fill="#8EA3AA">PG 18.7 (8 vCPU, 100 sessions, 1s):  </tspan><tspan fill="#50FA7B" font-weight="600">~0.22% host CPU</tspan><tspan fill="#4E666E">  ·  </tspan><tspan fill="#E6EDF3" font-weight="600">-0.70% TPS at saturation</tspan><tspan fill="#4E666E">  ·  </tspan><tspan fill="#E6EDF3" font-weight="600">75.7 MiB/d WAL</tspan><tspan fill="#8EA3AA"> (11.4 unlogged)</tspan>
+  <text x="480" y="346" text-anchor="middle" class="mono" font-size="10.2">
+    <tspan fill="#8EA3AA">PG 18.7 (8 vCPU, 100 sessions, cron.log_run=off):  </tspan><tspan fill="#50FA7B" font-weight="600">~0.22% CPU</tspan><tspan fill="#4E666E"> · </tspan><tspan fill="#E6EDF3" font-weight="600">-0.70% RO TPS</tspan><tspan fill="#4E666E"> · </tspan><tspan fill="#E6EDF3" font-weight="600">75.7 MiB/d WAL</tspan><tspan fill="#8EA3AA"> (11.4 unlogged)</tspan>
   </text>
 </svg>

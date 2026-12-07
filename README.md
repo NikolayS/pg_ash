@@ -134,7 +134,7 @@ from ash.top(
 
 | `key` (`query_id`) | `query_text` | `avg_aas` | `pct` |
 |---|---|---:|---:|
-| `-6796648778530205384` | `UPDATE pgbench_accounts SET abalance = abalance + $1...` | 8.10 | 100.00 |
+| `-6796648778530205384` | `UPDATE pgbench_accounts SET abalance = abalance + $1` | 8.10 | 100.00 |
 
 ```sql
 select key, avg_aas_1, avg_aas_2, avg_delta, pct_2
@@ -146,11 +146,11 @@ from ash.compare(
 
 | `key` | `avg_aas_1` (baseline) | `avg_aas_2` (storm) | `avg_delta` | `pct_2` |
 |---|---:|---:|---:|---:|
-| `Lock:transactionid` | | 8.10 | +8.10 | 62.39 |
-| `Lock:tuple` | | 2.90 | +2.90 | 22.34 |
+| `Lock:transactionid` | | 8.10 | 8.10 | 62.39 |
+| `Lock:tuple` | | 2.90 | 2.90 | 22.34 |
 | `CPU*` | 1.76 | 1.05 | -0.71 | 8.09 |
-| `IO:DataFileRead` | | 0.28 | +0.28 | 2.18 |
-| `IO:WalWrite` | | 0.23 | +0.23 | 1.80 |
+| `IO:DataFileRead` | | 0.28 | 0.28 | 2.18 |
+| `IO:WalWrite` | | 0.23 | 0.23 | 1.80 |
 
 Diagnosis in seconds: `Lock:transactionid` (+8.10 AAS, 62.39%) and `Lock:tuple` (+2.90 AAS, 22.34%) explain 85% of active session time, and 100% of `Lock:transactionid` comes from one statement (`-6796648778530205384`), while `CPU*` dropped from 1.76 to 1.05 AAS.
 

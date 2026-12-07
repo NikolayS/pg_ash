@@ -69,7 +69,8 @@
   <text x="732" y="103" text-anchor="middle" class="mono" font-size="13.5" font-weight="700" fill="#E6EDF3">13.0 AAS</text>
 
   <!-- Clean inline annotations on Column 3 (strictly inside plot area above y=244) -->
-  <text x="732" y="197" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#0D1618">Lock 11.0</text>
+  <text x="732" y="142" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#F4F8FA">tuple 2.9</text>
+  <text x="732" y="197" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#0D1618">txid 8.1</text>
   <path d="M791 238.5 H801 V229 H810" fill="none" stroke="#50FA7B" stroke-width="1"/>
   <text x="815" y="226" class="mono" font-size="10.5" fill="#50FA7B">CPU* 1.05</text>
   <text x="815" y="239" class="mono" font-size="10" fill="#8EA3AA">(starved)</text>
@@ -94,7 +95,7 @@
   <text x="644" y="282" class="mono" font-size="12" font-weight="700" fill="#FF5555">AAS &gt;&gt; vCPUs</text>
   <text x="752" y="282" class="sans" font-size="12" font-weight="600" fill="#E6EDF3">Contention</text>
   <text x="644" y="303" class="sans" font-size="11.5" fill="#B8C7CC">Real lock storm (19:44–19:49 below).</text>
-  <text x="644" y="322" class="sans" font-size="11" fill="#7F949B">85% Lock waits; CPU drops 1.8 → 1.05.</text>
+  <text x="644" y="322" class="sans" font-size="11" fill="#7F949B">85% Lock waits; CPU* drops 1.76 → 1.05.</text>
 
   <!-- Legend footer -->
   <line x1="12" y1="356" x2="948" y2="356" stroke="#213339" stroke-width="1"/>
