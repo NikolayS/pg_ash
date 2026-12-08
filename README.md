@@ -32,10 +32,10 @@ When latency spikes at 3 AM and calms down before you open `psql`, `pg_stat_acti
 
 ## Quick start
 
-This branch holds `2.0-rc5` (check out `v1.5` for the last 1.x release). Install into the database that will store history (when using `pg_cron`, install in `cron.database_name`; `pg_ash` still observes all cluster databases):
+Install `pg_ash 2.0` into the database that will store history (check out `v1.5` for the last 1.x release; when using `pg_cron`, install in `cron.database_name` -- `pg_ash` still observes all cluster databases):
 
 ```bash
-git clone --branch v2.0-rc5 https://github.com/NikolayS/pg_ash.git
+git clone --branch v2.0 https://github.com/NikolayS/pg_ash.git
 cd pg_ash
 ```
 
@@ -64,7 +64,7 @@ select ash.uninstall('yes');
 - **Database drivers (no `psql`):** Apps using ActiveRecord, `psycopg`, `pgx`, or JDBC can run [`sql/ash-install-standalone.sql`](sql/ash-install-standalone.sql) in autocommit mode ([driver install guide](docs/REFERENCE.md#installing-through-a-database-driver-no-psql)).
 - **Privileges:** Run sampling as a superuser or a member of `pg_read_all_stats` so session state, wait events, and `query_id` stay visible across roles; grant read-only access with `select ash.grant_reader('role');` (`pg_monitor` gets reader access by default). See [Privileges](docs/REFERENCE.md#privileges).
 - <a id="scheduling"></a>**Scheduling (`pg_cron` or external):** `ash.start()` registers `pg_cron` jobs when installed in `cron.database_name`; without `pg_cron`, call `CALL ash.run_take_sample()` from any external scheduler at the configured interval. See [Scheduling](docs/REFERENCE.md#scheduling).
-- <a id="upgrade-to-20-rc-1"></a><a id="upgrade-to-20-rc-2"></a><a id="upgrade-to-20-rc-3"></a><a id="upgrade-to-20-rc-4"></a><a id="upgrade-to-20-rc-5"></a><a id="rc-upgrade-safety"></a>**Upgrading:** 2.0 replaces the 1.x readers with the unified AAS API; see [Upgrade to 2.0 rc 5](docs/REFERENCE.md#upgrade-to-20-rc-5).
+- <a id="upgrade-to-20-rc-1"></a><a id="upgrade-to-20-rc-2"></a><a id="upgrade-to-20-rc-3"></a><a id="upgrade-to-20-rc-4"></a><a id="upgrade-to-20-rc-5"></a><a id="upgrade-to-20"></a><a id="rc-upgrade-safety"></a>**Upgrading:** 2.0 replaces the 1.x readers with the unified AAS API; see [Upgrade to 2.0](docs/REFERENCE.md#upgrade-to-20).
 - **Try in 2 minutes on Docker:** Run the self-contained [before/after lock lab](examples/README.md#beforeafter-lock-lab).
 
 <a id="sql-tools-for-the-investigation"></a>
@@ -227,14 +227,61 @@ select jsonb_pretty(ash.report(since => :'storm_since', until => :'storm_until',
 {
   "vcpus": 8,
   "coverage": {
-    "from": "2026-12-04T19:44:00-08:00", "to": "2026-12-04T19:49:00-08:00",
-    "source": "rollup_1m", "minutes_expected": 5, "minutes_with_data": 5,
+    "from": "2026-12-04T19:44:00-08:00",
+    "to": "2026-12-04T19:49:00-08:00",
+    "source": "rollup_1m",
+    "minutes_expected": 5,
+    "minutes_with_data": 5,
     "raw_retention_start": "2026-12-02T20:28:00-08:00"
   },
-  "aas_avg": { "cpu": 1.05, "lock": 11.00, "io": 0.60, "lwlock": 0.03, "ipc": 0.02, "buffer": 0.00, "total": 12.70 },
-  "aas_p99": { "cpu": 1.16, "lock": 11.00, "io": 0.67, "lwlock": 0.08, "ipc": 0.08, "buffer": 0.00, "total": 12.83 },
-  "top_events_p99": { "lock": ["transactionid(8.1)", "tuple(2.9)"], "ipc": ["ParallelFinish(0.1)"], "lwlock": ["BufferMapping(0.1)"], "io": [], "buffer": [] },
-  "top_queryids_p99": { "total": ["-6796648778530205384(11.3)", "-2538398869712507982(1.0)"], "lock": ["-6796648778530205384(11.0)"], "ipc": ["-2538398869712507982(0.1)"], "lwlock": ["-2538398869712507982(0.0)", "3886912043147135675(0.0)"] },
+  "aas_avg": {
+    "cpu": 1.05,
+    "lock": 11.00,
+    "io": 0.60,
+    "lwlock": 0.03,
+    "ipc": 0.02,
+    "buffer": 0.00,
+    "total": 12.70
+  },
+  "aas_p99": {
+    "cpu": 1.16,
+    "lock": 11.00,
+    "io": 0.67,
+    "lwlock": 0.08,
+    "ipc": 0.08,
+    "buffer": 0.00,
+    "total": 12.83
+  },
+  "top_events_p99": {
+    "lock": [
+      "transactionid(8.1)",
+      "tuple(2.9)"
+    ],
+    "ipc": [
+      "ParallelFinish(0.1)"
+    ],
+    "lwlock": [
+      "BufferMapping(0.1)"
+    ],
+    "io": [],
+    "buffer": []
+  },
+  "top_queryids_p99": {
+    "total": [
+      "-6796648778530205384(11.3)",
+      "-2538398869712507982(1.0)"
+    ],
+    "lock": [
+      "-6796648778530205384(11.0)"
+    ],
+    "ipc": [
+      "-2538398869712507982(0.1)"
+    ],
+    "lwlock": [
+      "-2538398869712507982(0.0)",
+      "3886912043147135675(0.0)"
+    ]
+  },
   "top_queryids_available": true
 }
 ```
@@ -288,6 +335,13 @@ Measured on Postgres 18.7 (8 dedicated vCPUs, 30.6 GiB RAM, `pgbench` across 10�
 | Steady-state WAL overhead | **31–76 MiB/day** logged at 1s (10–100 sessions), **14.9 MiB/day** at 15s cadence, **11.4 MiB/day** at 1s via `ash.set_sample_persistence('unlogged')` (both at 100 sessions; raw ring empties on crash/failover while rollups stay logged) |
 
 Disable `pg_cron` run history (`alter system set cron.log_run = off;` + restart) on busy servers so `cron.job_run_details` does not add ~95 MiB/day of extra WAL. See [Retention and storage](docs/REFERENCE.md#retention-and-storage).
+
+## Who uses pg_ash
+
+- **PostgresAI** -- used in PostgresAI monitoring and AI-assisted troubleshooting workflows (SAMO).
+- **GitLab** -- integrated optional `pg_ash` sampling (off by default) for self-managed instances in [`gitlab-org/gitlab!250170`](https://gitlab.com/gitlab-org/gitlab/-/merge_requests/250170).
+
+Using `pg_ash` in production or building tooling on top of it? Open a PR to add your project here.
 
 <a id="requirements"></a>
 <a id="known-limits"></a>

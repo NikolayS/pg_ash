@@ -9544,6 +9544,12 @@ jobs:
         run: |
           bash devel/tests/config_normalization_atomicity.sh
 
+      - name: "Legacy canonical migration atomicity (#124)"
+        env:
+          PGPASSWORD: postgres
+        run: |
+          bash devel/tests/legacy_migration_atomicity.sh
+
       - name: "Promoted public migration supports historical tags and reapply"
         env:
           PGPASSWORD: postgres
