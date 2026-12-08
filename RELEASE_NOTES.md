@@ -1,12 +1,12 @@
-# pg_ash 2.0 rc 5 release notes
+# pg_ash 2.0 release notes
 
-This release candidate stamps the tested 2.0 installer as `2.0-rc5` alongside
-the plain-SQL standalone installer (`sql/ash-install-standalone.sql`). Fresh
-`psql` installs use `\i sql/ash-install.sql`; apps installing through a database
-driver without `psql` execute `sql/ash-install-standalone.sql` in autocommit
-mode. Upgrades from 1.5 or any earlier 2.0 prerelease (`2.0-alpha1` through
-`2.0-rc4`) use `\i sql/migrations/ash-1.5-to-2.0.sql` after applying any missing
-1.x migrations. The same migration is safe to reapply to `2.0-rc5`. Root-level
+`pg_ash 2.0` is generally available alongside the plain-SQL standalone
+installer (`sql/ash-install-standalone.sql`). Fresh `psql` installs use
+`\i sql/ash-install.sql`; apps installing through a database driver without
+`psql` execute `sql/ash-install-standalone.sql` in autocommit mode. Upgrades
+from 1.5 or any earlier 2.0 prerelease (`2.0-alpha1` through `2.0-rc5`) use
+`\i sql/migrations/ash-1.5-to-2.0.sql` after applying any missing 1.x
+migrations. The same migration is safe to reapply to `2.0`. Root-level
 `sql/ash-X.Y-to-A.B.sql` wrappers remain for compatibility.
 
 The 2.0 line introduces a breaking reader API and removes parameter-name
@@ -26,6 +26,19 @@ replaced by the AAS-oriented 2.0 API:
 | `query_waits(q)` | `top('wait_event', query_id => q)` |
 | `event_queries(e)` | `top('query_id', wait_event => e)` |
 | `samples_by_database` | `top('database')` |
+
+## Changes since 2.0 rc 5
+
+- **Atomic fail-fast legacy migrations (`1.0`–`1.3`).** Wrapped
+  `sql/migrations/ash-1.0-to-1.1.sql`, `ash-1.1-to-1.2.sql`, and
+  `ash-1.2-to-1.3.sql` with `ON_ERROR_ROLLBACK off`, `ON_ERROR_STOP on`, and
+  `BEGIN; ... COMMIT;` (and added `ON_ERROR_ROLLBACK off` / `ON_ERROR_STOP on`
+  to `ash-1.3-to-1.4.sql`), with regression coverage in
+  `devel/tests/legacy_migration_atomicity.sh`. (Fixes [#124](https://github.com/NikolayS/pg_ash/issues/124))
+- **Bespoke README visuals and adoption list.** Added `assets/aas_concept.svg`
+  and `assets/architecture.svg`, replaced monochrome terminal stills with
+  copyable Markdown tables and `jq`-formatted JSON, and added a `Who uses pg_ash`
+  section. ([PR #332](https://github.com/NikolayS/pg_ash/pull/332))
 
 ## Changes since 2.0 rc 4
 
